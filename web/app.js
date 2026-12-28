@@ -4,6 +4,9 @@ let token = localStorage.getItem(TOKEN_KEY) || '', models = [];
 let convs = JSON.parse(localStorage.getItem(CONV_KEY) || '[]');
 let curId = localStorage.getItem(CUR_KEY), model = localStorage.getItem(MODEL_KEY) || '';
 let abort = null, streaming = false, afterToken = null, sheetMode = '';
+let streamSeq = 0, activeStream = 0;
+const TAURI = !!(window.__TAURI__ && window.__TAURI__.core);
+const invoke = TAURI ? window.__TAURI__.core.invoke : null;
 const chatEl = $('#chat'), input = $('#input'), sendBtn = $('#send'), sheet = $('#sheet');
 const hdr = () => ({ 'X-Access-Token': token });
 function save() {
@@ -63,11 +66,31 @@ function renderCredit(k) {
   chip.title = lim ? `$${Number(k.limit_remaining).toFixed(2)} left of $${Number(k.limit).toFixed(2)}` : 'no spend limit';
   chip.hidden = false;
 }
+function isAuthError(e) {
+  return /no API key|unauthorized|401|user not found|invalid.*key/i.test(String((e && e.message) || e));
+}
 async function refreshKey() {
+  if (TAURI) {
+    try { renderCredit(await invoke('key_info')); } catch {}
+    return;
+  }
   const r = await fetch('/api/key', { headers: hdr() });
   if (r.ok) renderCredit(await r.json());
 }
 async function loadMeta() {
+  if (TAURI) {
+    if (!(await invoke('has_key').catch(() => false))) return showToken(loadMeta);
+    try {
+      const [ms, k] = await Promise.all([invoke('models'), invoke('key_info')]);
+      models = ms || [];
+      if (!model || !models.some((m) => m.id === model)) { model = models[0] ? models[0].id : ''; save(); }
+      setModelLabel();
+      renderCredit(k);
+    } catch (e) {
+      if (isAuthError(e)) showToken(loadMeta);
+    }
+    return;
+  }
   const [mr, kr] = await Promise.all([fetch('/api/models', { headers: hdr() }), fetch('/api/key', { headers: hdr() })]);
   if (mr.status === 401 || kr.status === 401) return showToken(loadMeta);
   if (!mr.ok) return;
@@ -78,17 +101,29 @@ async function loadMeta() {
 }
 
 // ---- token screen ----
+function applyMode() {
+  if (!TAURI) return;
+  $('#tokenTitle').textContent = 'OpenRouter API key';
+  $('#tokenHint').textContent = 'Stored on this device. Create a key at openrouter.ai/keys.';
+  $('#tokenInput').placeholder = 'sk-or-…';
+}
 function showToken(retry) {
   if (retry) afterToken = retry;
   $('#tokenScreen').hidden = false;
+  $('#tokenInput').value = '';
   $('#tokenInput').focus();
 }
-$('#tokenForm').addEventListener('submit', (e) => {
+$('#tokenForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   const t = $('#tokenInput').value.trim();
   if (!t) return;
-  token = t;
-  localStorage.setItem(TOKEN_KEY, t);
+  if (TAURI) {
+    try { await invoke('save_key', { key: t }); }
+    catch (err) { $('#tokenHint').textContent = String(err); return; }
+  } else {
+    token = t;
+    localStorage.setItem(TOKEN_KEY, t);
+  }
   $('#tokenScreen').hidden = true;
   $('#tokenInput').value = '';
   const retry = afterToken;
@@ -153,6 +188,13 @@ function fillSheet() {
     n.textContent = '+ New chat';
     n.onclick = newChat;
     body.append(n);
+    if (TAURI) {
+      const k = document.createElement('button');
+      k.className = 'row';
+      k.textContent = 'Change API key';
+      k.onclick = () => { sheet.close(); showToken(loadMeta); };
+      body.append(k);
+    }
     for (const c of convs) {
       const b = document.createElement('button');
       b.className = 'row' + (c.id === curId ? ' selected' : '');
@@ -187,6 +229,14 @@ async function errorText(res) {
     return 'HTTP ' + res.status;
   }
 }
+function applyDelta(msg, node, content, reasoning) {
+  if (reasoning) { msg.reasoning += reasoning; paint(node, msg); }
+  if (content) { msg.content += content; paint(node, msg); }
+  scrollDown();
+}
+function applyFinish(msg, node, usage) {
+  if (usage) { msg.usage = usage; paint(node, msg); }
+}
 function setStreaming(on) {
   streaming = on;
   sendBtn.textContent = on ? 'Stop' : 'Send';
@@ -210,45 +260,56 @@ async function send() {
   chatEl.append(node);
   scrollDown();
   save();
-  abort = new AbortController();
+  abort = TAURI ? null : new AbortController();
   setStreaming(true);
   let failed = false;
   try {
-    const res = await fetch('/api/chat', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...hdr() },
-      body: JSON.stringify({ model, messages: payload }),
-      signal: abort.signal,
-    });
-    if (res.status === 401) { const err = new Error('unauthorized'); err.unauthorized = true; throw err; }
-    if (!res.ok) throw new Error(await errorText(res));
-    const reader = res.body.getReader();
-    const dec = new TextDecoder();
-    let buf = '';
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buf += dec.decode(value, { stream: true });
-      const lines = buf.split('\n');
-      buf = lines.pop();
-      for (const line of lines) {
-        if (!line.startsWith('data:')) continue;
-        const p = line.slice(5).trim();
-        if (!p || p === '[DONE]') continue;
-        let ev;
-        try { ev = JSON.parse(p); } catch { continue; }
-        if (ev.error) throw new Error(ev.error.message || 'stream error');
-        const d = (ev.choices && ev.choices[0] && ev.choices[0].delta) || {};
-        if (d.reasoning) { msg.reasoning += d.reasoning; paint(node, msg); }
-        if (d.content) { msg.content += d.content; paint(node, msg); }
-        if (ev.usage) msg.usage = ev.usage;
-        scrollDown();
+    if (TAURI) {
+      activeStream = ++streamSeq;
+      let streamErr = null;
+      const ch = new window.__TAURI__.core.Channel();
+      ch.onmessage = (ev) => {
+        if (ev.type === 'delta') applyDelta(msg, node, ev.content, ev.reasoning);
+        else if (ev.type === 'finish') applyFinish(msg, node, ev.usage);
+        else if (ev.type === 'error') streamErr = streamErr || new Error(ev.message || 'stream error');
+      };
+      await invoke('chat', { model, messages: payload, streamId: activeStream, onEvent: ch });
+      if (streamErr) throw streamErr;
+    } else {
+      const res = await fetch('/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...hdr() },
+        body: JSON.stringify({ model, messages: payload }),
+        signal: abort.signal,
+      });
+      if (res.status === 401) { const err = new Error('unauthorized'); err.unauthorized = true; throw err; }
+      if (!res.ok) throw new Error(await errorText(res));
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        const lines = buf.split('\n');
+        buf = lines.pop();
+        for (const line of lines) {
+          if (!line.startsWith('data:')) continue;
+          const p = line.slice(5).trim();
+          if (!p || p === '[DONE]') continue;
+          let ev;
+          try { ev = JSON.parse(p); } catch { continue; }
+          if (ev.error) throw new Error(ev.error.message || 'stream error');
+          const d = (ev.choices && ev.choices[0] && ev.choices[0].delta) || {};
+          applyDelta(msg, node, d.content, d.reasoning);
+          if (ev.usage) applyFinish(msg, node, ev.usage);
+        }
       }
     }
   } catch (e) {
     if (e.name === 'AbortError') {
       // user pressed Stop: keep the partial answer
-    } else if (e.unauthorized) {
+    } else if (e.unauthorized || (TAURI && isAuthError(e))) {
       failed = true;
       c.messages.pop();
       c.messages.pop();
@@ -259,7 +320,7 @@ async function send() {
     } else {
       failed = true;
       c.messages.pop();
-      c.messages.push({ role: 'error', content: e.message || 'request failed' });
+      c.messages.push({ role: 'error', content: (e && e.message) || String(e) || 'request failed' });
       save();
       render();
     }
@@ -279,7 +340,11 @@ function autoGrow() {
   input.style.height = 'auto';
   input.style.height = Math.min(input.scrollHeight, 140) + 'px';
 }
-sendBtn.onclick = () => { if (streaming && abort) abort.abort(); else send(); };
+sendBtn.onclick = () => {
+  if (!streaming) return send();
+  if (TAURI) invoke('cancel_chat', { streamId: activeStream });
+  else if (abort) abort.abort();
+};
 input.addEventListener('input', autoGrow);
 input.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey && !window.matchMedia('(pointer: coarse)').matches) {
@@ -291,4 +356,7 @@ input.addEventListener('keydown', (e) => {
 // ---- init ----
 render();
 setModelLabel();
-if (token) loadMeta(); else showToken(loadMeta);
+applyMode();
+if (TAURI) {
+  invoke('has_key').then((has) => { if (has) loadMeta(); else showToken(loadMeta); }, () => showToken(loadMeta));
+} else if (token) loadMeta(); else showToken(loadMeta);

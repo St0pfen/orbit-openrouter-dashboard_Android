@@ -72,6 +72,71 @@ safe-area insets for notches.
 - Error body: `{"error":{"message":"…","code":400}}` (HTTP 400 for unknown model).
 - Auth: `Authorization: Bearer <key>`.
 
+## 4b. Android delivery (steer 2026-12-28)
+
+Admiral: the app must ship as an Android APK, with a Google Play release possible
+later. Consequences:
+
+- The phone app is self-contained: the user's OpenRouter key lives on the device,
+  the app calls `api.openrouter.ai` directly. The Axum binary stays as the
+  desktop/LAN preview of the same UI, not the Android runtime.
+- Target: Tauri v2 Android (`src-tauri/`), frontend = the existing `web/` files
+  (frontendDist). Transport changes from `fetch('/api/*')` to Tauri commands:
+  `models`, `key_info`, `save_key`, `chat` (streaming through `tauri::ipc::Channel`).
+  `src/openrouter.rs` trim/parse helpers stay shared.
+- Key storage: app-private config dir (`tauri::Manager::app_config_dir`), file
+  mode 600. No cloud sync. Settings sheet gets the key field.
+- Application id: `de.st0pfen.openroutermobile`. Version 0.1.0.
+- Play Store later: AAB via Gradle `bundleRelease`, own upload keystore (never in
+  the repo), target SDK per Play policy, closed testing for new personal
+  developer accounts.
+- Verification: build debug APK, install in a local x86_64 emulator, exercise
+  model list + a real streaming chat, screenshot.
+
+### Fixed Tauri integration decisions (researched 2026-12-28)
+
+- Tauri 2.13.1 (MSRV rustc 1.92, host 1.101). tauri-cli 2.13.1 pins Android SDK
+  platform 37 + NDK 29.0.13846066; template: Gradle 9.9.2, AGP 9.5.2, targetSdk 37,
+  minSdk 24, INTERNET permission, cleartext false in release. JAVA_HOME must be
+  JDK 21 (`/usr/lib/jvm/java-21-openjdk-amd64`), ANDROID_HOME `~/Android/Sdk`.
+- New crate `src-tauri/` (package `openrouter-mobile-app`, lib
+  `openrouter_mobile_app_lib`, crate-type `[staticlib, cdylib, rlib]`), depends on
+  the existing `openrouter-mobile` path crate and reuses `openrouter::trim_models`,
+  `trim_key`, `parse_event`. Existing Axum binary stays untouched and green.
+- Frontend: same `web/` dir as `frontendDist`, `withGlobalTauri: true`, no bundler,
+  no npm. `app.js` gets a transport switch: `window.__TAURI__.core` present →
+  `invoke` + `Channel`; otherwise the existing `fetch('/api/*')` preview path.
+- All HTTP in Rust (reqwest, rustls). No HTTP-Referer header (creates a public
+  app listing); send `X-OpenRouter-Title: OpenRouter Mobile` and
+  `X-OpenRouter-App-Visibility: hidden`.
+- Commands: `has_key`, `save_key`, `clear_key`, `models`, `key_info`,
+  `chat(model, messages, temperature?, max_tokens?, stream_id, on_event: Channel)`,
+  `cancel_chat(stream_id)`. Channel events are tagged JSON:
+  `{type:"delta",content,reasoning}`, `{type:"finish",finish_reason,usage}`,
+  `{type:"error",message}`, `{type:"done"}`. Cancellation via an
+  `AtomicBool` per stream id in state.
+- Key store: file `key` (0600) in `app_config_dir()`. Plaintext with a
+  `shortcut:` comment (upgrade path: Android Keystore / stronghold plugin).
+- CSP: `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline';
+  img-src 'self' data:; connect-src ipc: http://ipc.localhost`.
+- `cargo tauri android init` output (`src-tauri/gen/android`) is committed, except
+  `keystore.properties` and any keystore. Release signing + Play upload are a
+  later, separate step (own keystore outside the repo).
+
+## Verification status (2026-12-28)
+
+- Server crate: 9 tests green; live e2e (454 models, SSE stream, browser UI at 390 px).
+- App logic: 9 tests green (`--no-default-features`, host has no glib).
+- Frontend Tauri transport (invoke + Channel) exercised in Chromium via an IPC shim
+  against the preview server: key screen, save, model picker, streaming answer
+  with reasoning + usage line.
+- Release APK built and signed with the Android debug keystore
+  (`dist/openrouter-mobile-0.1.0-arm64-debugsigned.apk`, arm64-v8a, 15 MB).
+- Emulator (TCG, no KVM): APK installs and MainActivity launches, but the WebView
+  renderer never spawns under software emulation (white screen, system ANRs). No
+  runtime proof on Android yet — needs a real device.
+- Open: Play upload keystore + AAB, real-device smoke test.
+
 ## 5. Tests (red first)
 
 - openrouter: model trim from fixture JSON, key trim, SSE delta parse
