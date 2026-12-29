@@ -6,7 +6,7 @@ import path from 'node:path';
 
 const require = createRequire(import.meta.url);
 const here = path.dirname(fileURLToPath(import.meta.url));
-const { MDLib, ModelLib } = require(path.join(here, '..', 'web', 'lib.js'));
+const { MDLib, ModelLib, ActivityLib, LogLib } = require(path.join(here, '..', 'web', 'lib.js'));
 
 // ---- MDLib.parse ----
 
@@ -156,4 +156,121 @@ test('filterModels: price sort puts negative (variable) prices last', () => {
 
 test('filterModels: combined query and filter', () => {
   assert.deepEqual(ids(ModelLib.filterModels(models, { q: 'al', filter: 'vision' })), ['a/a']);
+});
+
+// ---- ActivityLib.aggregate ----
+
+const actRows = [
+  { date: '2026-12-28', model: 'B/beta', provider_name: 'p', requests: 2, prompt_tokens: 100, completion_tokens: 50, usage: 0.01 },
+  { date: '2026-12-28', model: 'A/alpha', provider_name: 'p', requests: 1, prompt_tokens: 10, completion_tokens: 5, usage: 0.001 },
+  { date: '2026-12-27', model: 'A/alpha', provider_name: 'p', requests: 3, prompt_tokens: 200, completion_tokens: 100, usage: 0.02 },
+  { date: '2026-12-20', model: 'A/alpha', provider_name: 'p', requests: 1, prompt_tokens: 1000, completion_tokens: 0, usage: 0.1 },
+];
+
+test('aggregate: groups by date, newest first, models sorted by name', () => {
+  const res = ActivityLib.aggregate(actRows, { days: 30 });
+  assert.deepEqual(res.days.map((d) => d.date), ['2026-12-28', '2026-12-27', '2026-12-20']);
+  const first = res.days[0];
+  assert.equal(first.requests, 3);
+  assert.equal(first.tokens, 165);
+  assert.ok(Math.abs(first.usage - 0.011) < 1e-9);
+  assert.deepEqual(first.models.map((r) => r.model), ['A/alpha', 'B/beta']);
+  assert.equal(res.days[1].requests, 3);
+  assert.equal(res.days[1].tokens, 300);
+});
+
+test('aggregate: total sums requests, tokens and usage', () => {
+  const res = ActivityLib.aggregate(actRows, { days: 30 });
+  assert.deepEqual({ requests: res.total.requests, tokens: res.total.tokens }, { requests: 7, tokens: 1465 });
+  assert.ok(Math.abs(res.total.usage - 0.131) < 1e-9);
+});
+
+test('aggregate: default window is 30 days from the newest row date', () => {
+  const res = ActivityLib.aggregate(actRows, {});
+  assert.deepEqual(res.days.map((d) => d.date), ['2026-12-28', '2026-12-27', '2026-12-20']);
+});
+
+test('aggregate: 7-day window is relative to the newest row date, not the wall clock', () => {
+  const old = [
+    { date: '2020-01-10', model: 'm', requests: 1, prompt_tokens: 1, completion_tokens: 1, usage: 0.5 },
+    { date: '2020-01-04', model: 'm', requests: 1, prompt_tokens: 1, completion_tokens: 1, usage: 0.5 },
+    { date: '2020-01-03', model: 'm', requests: 1, prompt_tokens: 1, completion_tokens: 1, usage: 0.5 },
+  ];
+  const res = ActivityLib.aggregate(old, { days: 7 });
+  // window 2020-01-04 .. 2020-01-10 inclusive: 2020-01-03 is outside
+  assert.deepEqual(res.days.map((d) => d.date), ['2020-01-10', '2020-01-04']);
+  assert.deepEqual(res.total, { requests: 2, tokens: 4, usage: res.total.usage });
+});
+
+test('aggregate: model filter is a case-insensitive substring on row.model', () => {
+  const res = ActivityLib.aggregate(actRows, { days: 30, model: 'ALP' });
+  assert.deepEqual(res.days.map((d) => d.date), ['2026-12-28', '2026-12-27', '2026-12-20']);
+  assert.ok(res.days.every((d) => d.models.every((r) => r.model === 'A/alpha')));
+  assert.equal(res.total.requests, 5);
+  const beta = ActivityLib.aggregate(actRows, { days: 30, model: 'beta' });
+  assert.deepEqual(beta.days.map((d) => d.date), ['2026-12-28']);
+  assert.equal(beta.total.requests, 2);
+  assert.equal(beta.total.tokens, 150);
+});
+
+test('aggregate: ignores rows without a valid YYYY-MM-DD date', () => {
+  const rows = [
+    { date: 'not-a-date', model: 'm', requests: 9, prompt_tokens: 9, completion_tokens: 9, usage: 9 },
+    { date: '', model: 'm', requests: 9, prompt_tokens: 9, completion_tokens: 9, usage: 9 },
+    { date: undefined, model: 'm', requests: 9, prompt_tokens: 9, completion_tokens: 9, usage: 9 },
+    { date: '2026-12-28', model: 'm', requests: 1, prompt_tokens: 2, completion_tokens: 3, usage: 0.01 },
+  ];
+  const res = ActivityLib.aggregate(rows, { days: 30 });
+  assert.equal(res.days.length, 1);
+  assert.equal(res.days[0].date, '2026-12-28');
+  assert.deepEqual(res.total.requests, 1);
+  assert.equal(res.total.tokens, 5);
+});
+
+test('aggregate: empty or non-array input gives zero totals', () => {
+  assert.deepEqual(ActivityLib.aggregate([], { days: 30 }), { days: [], total: { requests: 0, tokens: 0, usage: 0 } });
+  assert.deepEqual(ActivityLib.aggregate(null, {}), { days: [], total: { requests: 0, tokens: 0, usage: 0 } });
+});
+
+// ---- LogLib.filter ----
+
+const logEntries = [
+  { id: 'g1', ts: 1, model: 'kimi/k3', prompt: 'Say hello', reply: 'Hello there', reasoning: 'greet', tokens: 10, cost: 0.001 },
+  { id: 'g2', ts: 2, model: 'claude/sonnet', prompt: 'Write code', reply: 'const x = 1;', reasoning: 'plan it', tokens: 20, cost: 0.002 },
+  { id: 'g3', ts: 3, model: 'kimi/k3', prompt: 'Sum it up', reply: 'Done', reasoning: null, tokens: null, cost: null },
+];
+const logIds = (list) => list.map((e) => e.id);
+
+test('filter: empty query returns all entries in order', () => {
+  assert.deepEqual(logIds(LogLib.filter(logEntries, '')), ['g1', 'g2', 'g3']);
+  assert.deepEqual(logIds(LogLib.filter(logEntries, '   ')), ['g1', 'g2', 'g3']);
+  assert.deepEqual(logIds(LogLib.filter(logEntries, null)), ['g1', 'g2', 'g3']);
+});
+
+test('filter: matches prompt, reply, reasoning and model case-insensitively', () => {
+  assert.deepEqual(logIds(LogLib.filter(logEntries, 'CONST')), ['g2']);
+  assert.deepEqual(logIds(LogLib.filter(logEntries, 'hello')), ['g1']);
+  assert.deepEqual(logIds(LogLib.filter(logEntries, 'PLAN')), ['g2']);
+  assert.deepEqual(logIds(LogLib.filter(logEntries, 'KIMI')), ['g1', 'g3']);
+  assert.deepEqual(logIds(LogLib.filter(logEntries, 'zzz')), []);
+});
+
+test('filter: handles missing text fields', () => {
+  const sparse = [{ id: 's1', model: 'm' }, { id: 's2', prompt: 'needle' }];
+  assert.deepEqual(logIds(LogLib.filter(sparse, 'needle')), ['s2']);
+  assert.deepEqual(logIds(LogLib.filter(sparse, 'm')), ['s1']);
+});
+
+// ---- LogLib.totals ----
+
+test('totals: counts entries and sums tokens and cost, ignoring null fields', () => {
+  const t = LogLib.totals(logEntries);
+  assert.equal(t.count, 3);
+  assert.equal(t.tokens, 30);
+  assert.ok(Math.abs(t.cost - 0.003) < 1e-9);
+});
+
+test('totals: empty input yields zeros', () => {
+  assert.deepEqual(LogLib.totals([]), { count: 0, tokens: 0, cost: 0 });
+  assert.deepEqual(LogLib.totals(null), { count: 0, tokens: 0, cost: 0 });
 });

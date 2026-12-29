@@ -460,7 +460,47 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.5); }
   font-weight: 600;
   cursor: pointer;
 }
-.log-row { font-size: 13px; overflow-wrap: anywhere; }
+/* ---- activity filters ---- */
+.activity-model {
+  box-sizing: border-box;
+  width: calc(100% - 16px);
+  margin: 2px 8px 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
+  font-size: 16px;
+}
+.refresh-btn { margin-left: auto; }
+
+/* ---- logs additions ---- */
+.logs-sum {
+  padding: 8px 10px 4px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.clear-logs { color: var(--err); font-size: 13px; }
+.log-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.log-row-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.log-del {
+  flex: none;
+  padding: 4px 6px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
 .section-title {
   padding: 10px 10px 2px;
   font-size: 11px;

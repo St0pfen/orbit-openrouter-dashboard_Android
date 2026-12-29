@@ -11,6 +11,7 @@ let modelFilter = 'all', modelSort = 'name';
 let curId = localStorage.getItem(CUR_KEY), model = localStorage.getItem(MODEL_KEY) || '';
 let abort = null, streaming = false, afterToken = null, sheetMode = '';
 let streamSeq = 0, activeStream = 0, cancelStream = null, activeLog = null;
+let activityDays = 30, activityModel = '', lastActivityRows = null;
 const TAURI = !!(window.__TAURI__ && window.__TAURI__.core);
 const invoke = TAURI ? window.__TAURI__.core.invoke : null;
 const chatEl = $('#chat'), input = $('#input'), sendBtn = $('#send'), sheet = $('#sheet');
@@ -178,8 +179,11 @@ function openSheet(title, mode) {
   sheetMode = mode;
   activeLog = null;
   $('#sheetTitle').textContent = title;
-  $('#search').hidden = mode !== 'models';
-  $('#search').value = '';
+  const search = $('#search');
+  search.hidden = mode !== 'models' && mode !== 'logs';
+  search.placeholder = mode === 'logs' ? 'Search logs…' : 'Search models…';
+  search.value = '';
+  if (mode === 'activity') lastActivityRows = null;
   fillSheet();
   if (!sheet.open) sheet.showModal();
 }
@@ -316,22 +320,6 @@ async function renderCredits(body) {
   }
 }
 
-function aggregateActivity(rows) {
-  const byDate = new Map();
-  for (const r of rows) {
-    const day = String(r.date || '').slice(0, 10);
-    if (!byDate.has(day)) byDate.set(day, { date: day, requests: 0, tokens: 0, usage: 0, models: [] });
-    const g = byDate.get(day);
-    g.requests += Number(r.requests || 0);
-    g.tokens += Number(r.prompt_tokens || 0) + Number(r.completion_tokens || 0);
-    g.usage += Number(r.usage || 0);
-    g.models.push(r);
-  }
-  const days = [...byDate.values()].sort((a, b) => b.date.localeCompare(a.date));
-  for (const d of days) d.models.sort((a, b) => String(a.model || '').localeCompare(String(b.model || '')));
-  return days;
-}
-
 function renderMgmtForm(body) {
   body.append(div(
     'sheet-note',
@@ -371,55 +359,96 @@ function renderMgmtForm(body) {
 }
 
 async function renderActivity(body) {
-  body.append(div('sheet-note', 'Loading…'));
-  try {
-    if (TAURI && !(await invoke('has_mgmt_key'))) {
+  if (lastActivityRows === null) {
+    body.innerHTML = '';
+    body.append(div('sheet-note', 'Loading…'));
+    try {
+      if (TAURI && !(await invoke('has_mgmt_key'))) {
+        if (sheetMode !== 'activity') return;
+        body.innerHTML = '';
+        renderMgmtForm(body);
+        return;
+      }
+      let rows;
+      if (TAURI) {
+        rows = await invoke('activity');
+      } else {
+        const r = await fetch('/api/activity', { headers: hdr() });
+        if (!r.ok) {
+          let j = {};
+          try { j = await r.json(); } catch {}
+          if (r.status === 400 && j.error === 'no management key') {
+            if (sheetMode !== 'activity') return;
+            body.innerHTML = '';
+            renderMgmtForm(body);
+            return;
+          }
+          throw new Error((j.error && j.error.message) || (typeof j.error === 'string' ? j.error : '') || ('HTTP ' + r.status));
+        }
+        rows = await r.json();
+      }
+      if (sheetMode !== 'activity') return;
+      lastActivityRows = Array.isArray(rows) ? rows : [];
+    } catch (e) {
       if (sheetMode !== 'activity') return;
       body.innerHTML = '';
-      renderMgmtForm(body);
+      body.append(div('sheet-note err', String((e && e.message) || e)));
       return;
     }
-    let rows;
-    if (TAURI) {
-      rows = await invoke('activity');
-    } else {
-      const r = await fetch('/api/activity', { headers: hdr() });
-      if (!r.ok) {
-        let j = {};
-        try { j = await r.json(); } catch {}
-        if (r.status === 400 && j.error === 'no management key') {
-          if (sheetMode !== 'activity') return;
-          body.innerHTML = '';
-          renderMgmtForm(body);
-          return;
-        }
-        throw new Error((j.error && j.error.message) || (typeof j.error === 'string' ? j.error : '') || ('HTTP ' + r.status));
-      }
-      rows = await r.json();
+  }
+  paintActivity(body);
+}
+
+function paintActivity(body) {
+  body.innerHTML = '';
+  const toolbar = div('model-filters activity-filters');
+  const list = div('activity-list');
+  const chips = [];
+  for (const n of [7, 14, 30]) {
+    const chip = document.createElement('button');
+    chip.className = 'chip' + (activityDays === n ? ' active' : '');
+    chip.textContent = n + 'd';
+    chip.onclick = () => {
+      activityDays = n;
+      for (const [d, c] of chips) c.classList.toggle('active', d === n);
+      paintActivityList(list);
+    };
+    chips.push([n, chip]);
+    toolbar.append(chip);
+  }
+  const refresh = document.createElement('button');
+  refresh.className = 'chip refresh-btn';
+  refresh.textContent = 'Refresh';
+  refresh.onclick = () => { lastActivityRows = null; renderActivity(body); };
+  toolbar.append(refresh);
+  const modelInput = document.createElement('input');
+  modelInput.type = 'search';
+  modelInput.className = 'activity-model';
+  modelInput.placeholder = 'Filter model…';
+  modelInput.autocomplete = 'off';
+  modelInput.value = activityModel;
+  modelInput.addEventListener('input', () => { activityModel = modelInput.value; paintActivityList(list); });
+  body.append(toolbar, modelInput, list);
+  paintActivityList(list);
+}
+
+function paintActivityList(list) {
+  list.innerHTML = '';
+  const agg = ActivityLib.aggregate(lastActivityRows || [], { days: activityDays, model: activityModel });
+  list.append(div('activity-sum', activityDays + 'd · ' + agg.total.requests + ' req · ' + agg.total.tokens + ' tok · ' + money(agg.total.usage)));
+  if (!agg.days.length) {
+    list.append(div('sheet-note', 'No activity in this range.'));
+    return;
+  }
+  for (const d of agg.days) {
+    list.append(div('day-head', d.date + ' · ' + d.requests + ' req · ' + d.tokens + ' tok · ' + money(d.usage)));
+    for (const r of d.models) {
+      const tok = Number(r.prompt_tokens || 0) + Number(r.completion_tokens || 0);
+      list.append(div(
+        'act-row',
+        d.date + ' · ' + (r.model || '') + ' · ' + Number(r.requests || 0) + ' req · ' + tok + ' tok · ' + money(r.usage)
+      ));
     }
-    if (sheetMode !== 'activity') return;
-    rows = Array.isArray(rows) ? rows : [];
-    body.innerHTML = '';
-    const days = aggregateActivity(rows);
-    const totReq = rows.reduce((s, r) => s + Number(r.requests || 0), 0);
-    const totTok = rows.reduce((s, r) => s + Number(r.prompt_tokens || 0) + Number(r.completion_tokens || 0), 0);
-    const totCost = rows.reduce((s, r) => s + Number(r.usage || 0), 0);
-    body.append(div('activity-sum', '30 days · ' + totReq + ' req · ' + totTok + ' tok · ' + money(totCost)));
-    if (!days.length) body.append(div('sheet-note', 'No activity in the last 30 days.'));
-    for (const d of days) {
-      body.append(div('day-head', d.date + ' · ' + d.requests + ' req · ' + d.tokens + ' tok · ' + money(d.usage)));
-      for (const r of d.models) {
-        const tok = Number(r.prompt_tokens || 0) + Number(r.completion_tokens || 0);
-        body.append(div(
-          'act-row',
-          d.date + ' · ' + (r.model || '') + ' · ' + Number(r.requests || 0) + ' req · ' + tok + ' tok · ' + money(r.usage)
-        ));
-      }
-    }
-  } catch (e) {
-    if (sheetMode !== 'activity') return;
-    body.innerHTML = '';
-    body.append(div('sheet-note err', String((e && e.message) || e)));
   }
 }
 
@@ -455,12 +484,47 @@ function renderLogs(body) {
     body.append(div('sheet-note', 'No logged chats yet.'));
     return;
   }
-  for (const e of logs) {
-    const b = document.createElement('button');
-    b.className = 'row log-row';
-    b.textContent = logRowText(e);
-    b.onclick = () => { activeLog = e; fillSheet(); };
-    body.append(b);
+  const q = $('#search').value;
+  const filtered = LogLib.filter(logs, q);
+  const t = LogLib.totals(filtered);
+  const countText = q.trim() ? filtered.length + ' of ' + logs.length : String(t.count);
+  body.append(div('logs-sum', countText + ' entries · ' + t.tokens + ' tok · ' + money(t.cost)));
+  const clear = document.createElement('button');
+  clear.className = 'row clear-logs';
+  clear.textContent = 'Clear all';
+  clear.onclick = () => {
+    if (!confirm('Delete all log entries?')) return;
+    logs = [];
+    saveLogs();
+    activeLog = null;
+    fillSheet();
+  };
+  body.append(clear);
+  if (!filtered.length) {
+    body.append(div('sheet-note', 'No matching log entries.'));
+    return;
+  }
+  for (const e of filtered) {
+    const row = document.createElement('div');
+    row.className = 'row log-row';
+    const txt = document.createElement('span');
+    txt.className = 'log-row-text';
+    txt.textContent = logRowText(e);
+    const del = document.createElement('button');
+    del.className = 'log-del';
+    del.textContent = '✕';
+    del.setAttribute('aria-label', 'Delete log entry');
+    del.onclick = (ev) => {
+      ev.stopPropagation();
+      const i = logs.indexOf(e);
+      if (i >= 0) logs.splice(i, 1);
+      saveLogs();
+      if (activeLog === e) activeLog = null;
+      fillSheet();
+    };
+    row.append(txt, del);
+    row.onclick = () => { activeLog = e; fillSheet(); };
+    body.append(row);
   }
 }
 async function renderLogDetail(body, e) {

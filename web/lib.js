@@ -225,8 +225,81 @@ const ModelLib = {
   },
 };
 
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+const ActivityLib = {
+  // Group activity rows into days inside a lookback window ending at the newest row date.
+  aggregate(rows, opts) {
+    const o = opts || {};
+    const days = Number(o.days) > 0 ? Math.floor(Number(o.days)) : 30;
+    const model = String(o.model || '').trim().toLowerCase();
+    const valid = (Array.isArray(rows) ? rows : [])
+      .map((r) => ({ row: r, date: String((r && r.date) || '').slice(0, 10) }))
+      .filter((x) => x.row && DATE_RE.test(x.date));
+    const zero = { requests: 0, tokens: 0, usage: 0 };
+    if (!valid.length) return { days: [], total: { ...zero } };
+
+    let newest = valid[0].date;
+    for (const x of valid) if (x.date > newest) newest = x.date;
+    const n = newest.split('-').map(Number);
+    const startMs = Date.UTC(n[0], n[1] - 1, n[2]) - (days - 1) * 86400000;
+    const startMsOf = (date) => {
+      const p = date.split('-').map(Number);
+      return Date.UTC(p[0], p[1] - 1, p[2]);
+    };
+
+    const byDate = new Map();
+    const total = { ...zero };
+    for (const { row, date } of valid) {
+      if (startMsOf(date) < startMs) continue;
+      if (model && String(row.model || '').toLowerCase().indexOf(model) < 0) continue;
+      if (!byDate.has(date)) byDate.set(date, { date, requests: 0, tokens: 0, usage: 0, models: [] });
+      const g = byDate.get(date);
+      const req = Number(row.requests || 0);
+      const tok = Number(row.prompt_tokens || 0) + Number(row.completion_tokens || 0);
+      const usage = Number(row.usage || 0);
+      g.requests += req;
+      g.tokens += tok;
+      g.usage += usage;
+      g.models.push(row);
+      total.requests += req;
+      total.tokens += tok;
+      total.usage += usage;
+    }
+    const out = [...byDate.values()].sort((a, b) => b.date.localeCompare(a.date));
+    for (const d of out) d.models.sort((a, b) => String(a.model || '').localeCompare(String(b.model || '')));
+    return { days: out, total };
+  },
+};
+
+const LogLib = {
+  filter(logs, q) {
+    const list = Array.isArray(logs) ? logs : [];
+    const needle = String(q == null ? '' : q).trim().toLowerCase();
+    if (!needle) return list.slice();
+    return list.filter((e) => {
+      if (!e) return false;
+      return ['prompt', 'reply', 'reasoning', 'model']
+        .some((k) => String(e[k] == null ? '' : e[k]).toLowerCase().indexOf(needle) >= 0);
+    });
+  },
+
+  totals(logs) {
+    const list = Array.isArray(logs) ? logs : [];
+    let tokens = 0, cost = 0;
+    for (const e of list) {
+      if (!e) continue;
+      if (e.tokens != null && !isNaN(Number(e.tokens))) tokens += Number(e.tokens);
+      if (e.cost != null && !isNaN(Number(e.cost))) cost += Number(e.cost);
+    }
+    return { count: list.length, tokens, cost };
+  },
+};
+
 globalThis.MDLib = MDLib;
 globalThis.ModelLib = ModelLib;
+globalThis.ActivityLib = ActivityLib;
+globalThis.LogLib = LogLib;
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { MDLib, ModelLib };
+  module.exports = { MDLib, ModelLib, ActivityLib, LogLib };
 }
