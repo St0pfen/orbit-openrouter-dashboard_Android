@@ -1,7 +1,7 @@
-use crate::openrouter::{trim_key, trim_models};
+use crate::openrouter::{trim_activity, trim_credits, trim_generation, trim_key, trim_models};
 use crate::AppState;
 use axum::body::Body;
-use axum::extract::{Request, State};
+use axum::extract::{Query, Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -18,6 +18,9 @@ pub fn router(state: AppState) -> Router {
     let api = Router::new()
         .route("/models", get(models))
         .route("/key", get(key))
+        .route("/credits", get(credits))
+        .route("/activity", get(activity))
+        .route("/generation", get(generation))
         .route("/chat", post(chat))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
     Router::new()
@@ -56,6 +59,77 @@ fn passthrough_status(code: u16) -> StatusCode {
 fn upstream_failed(e: reqwest::Error) -> Response {
     (StatusCode::BAD_GATEWAY, Json(json!({"error": format!("upstream request failed: {e}")})))
         .into_response()
+}
+
+/// GET an upstream JSON document with the given bearer key; upstream errors pass
+/// through unchanged (status + body), invalid JSON becomes 502.
+async fn upstream_json(st: &AppState, path: &str, key: &str) -> Result<Value, Response> {
+    let resp = match st
+        .client
+        .get(format!("{}{}", st.base_url, path))
+        .bearer_auth(key)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return Err(upstream_failed(e)),
+    };
+    let status = passthrough_status(resp.status().as_u16());
+    let bytes = match resp.bytes().await {
+        Ok(b) => b,
+        Err(e) => return Err(upstream_failed(e)),
+    };
+    if !status.is_success() {
+        return Err((status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response());
+    }
+    serde_json::from_slice::<Value>(&bytes).map_err(|_| {
+        (StatusCode::BAD_GATEWAY, Json(json!({"error": "invalid upstream response"}))).into_response()
+    })
+}
+
+fn encode_query(v: &str) -> String {
+    v.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// GET /api/credits — account credits, trimmed (inference key is enough).
+async fn credits(State(st): State<AppState>) -> Response {
+    match upstream_json(&st, "/credits", &st.api_key).await {
+        Ok(v) => Json(trim_credits(&v)).into_response(),
+        Err(r) => r,
+    }
+}
+
+/// GET /api/activity — needs the separate management key; 400 without it.
+async fn activity(State(st): State<AppState>) -> Response {
+    let Some(mgmt) = st.management_key.as_deref() else {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "no management key"})))
+            .into_response();
+    };
+    match upstream_json(&st, "/activity", mgmt).await {
+        Ok(v) => Json(Value::Array(trim_activity(&v))).into_response(),
+        Err(r) => r,
+    }
+}
+
+#[derive(Deserialize)]
+struct GenerationQuery {
+    id: String,
+}
+
+/// GET /api/generation?id=gen-… — server metadata for one generation.
+async fn generation(State(st): State<AppState>, Query(q): Query<GenerationQuery>) -> Response {
+    let path = format!("/generation?id={}", encode_query(&q.id));
+    match upstream_json(&st, &path, &st.api_key).await {
+        Ok(v) => Json(trim_generation(&v)).into_response(),
+        Err(r) => r,
+    }
 }
 
 /// GET /api/models — fetches the upstream list and trims it; upstream errors pass through.

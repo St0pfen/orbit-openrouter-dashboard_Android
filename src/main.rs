@@ -32,7 +32,13 @@ async fn main() {
         }
     };
     println!("openrouter-mobile listening on http://0.0.0.0:{port}");
-    axum::serve(listener, app(AppState::new(api_key, base_url, token)))
+    let mut state = AppState::new(api_key, base_url, token);
+    if let Ok(k) = std::env::var("OPENROUTER_MANAGEMENT_KEY") {
+        if !k.trim().is_empty() {
+            state = state.with_management_key(k.trim());
+        }
+    }
+    axum::serve(listener, app(state))
         .await
         .unwrap();
 }

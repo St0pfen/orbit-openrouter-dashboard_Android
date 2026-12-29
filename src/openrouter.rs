@@ -2,7 +2,7 @@ use serde_json::{json, Value};
 
 #[derive(Debug, PartialEq)]
 pub enum SseEvent {
-    Delta { content: String, reasoning: String },
+    Delta { content: String, reasoning: String, id: String },
     Finish { finish_reason: String, usage: Value },
     Done,
     Error(String),
@@ -45,9 +45,71 @@ pub fn trim_key(v: &Value) -> Value {
     json!({
         "usage": d["usage"],
         "usage_daily": d["usage_daily"],
+        "usage_weekly": d["usage_weekly"],
         "usage_monthly": d["usage_monthly"],
         "limit": d["limit"],
         "limit_remaining": d["limit_remaining"],
+    })
+}
+
+/// Account credits from GET /credits. Grant fields are only present when upstream sends them.
+pub fn trim_credits(v: &Value) -> Value {
+    let d = &v["data"];
+    let mut out = json!({
+        "total_credits": d["total_credits"],
+        "total_usage": d["total_usage"],
+    });
+    if let Some(g) = d.get("grant_credits") {
+        out["grant_credits"] = g.clone();
+    }
+    if let Some(g) = d.get("grant_usage") {
+        out["grant_usage"] = g.clone();
+    }
+    out
+}
+
+/// One activity row (per date + model) from GET /activity.
+pub fn trim_activity(v: &Value) -> Vec<Value> {
+    v["data"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|r| {
+                    json!({
+                        "date": r["date"],
+                        "model": r["model"],
+                        "provider_name": r["provider_name"],
+                        "requests": r["requests"],
+                        "prompt_tokens": r["prompt_tokens"],
+                        "completion_tokens": r["completion_tokens"],
+                        "reasoning_tokens": r["reasoning_tokens"],
+                        "cached_tokens": r["cached_tokens"],
+                        "usage": r["usage"],
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Generation detail from GET /generation?id=.
+pub fn trim_generation(v: &Value) -> Value {
+    let d = &v["data"];
+    json!({
+        "id": d["id"],
+        "model": d["model"],
+        "provider_name": d["provider_name"],
+        "created_at": d["created_at"],
+        "latency": d["latency"],
+        "generation_time": d["generation_time"],
+        "finish_reason": d["finish_reason"],
+        "tokens_prompt": d["tokens_prompt"],
+        "tokens_completion": d["tokens_completion"],
+        "tokens_reasoning": d["tokens_reasoning"],
+        "usage": d["usage"],
+        "streamed": d["streamed"],
+        "cancelled": d["cancelled"],
+        "is_byok": d["is_byok"],
     })
 }
 
@@ -85,7 +147,8 @@ pub fn parse_event(line: &str) -> SseEvent {
     if content.is_empty() && reasoning.is_empty() {
         return SseEvent::Ignore;
     }
-    SseEvent::Delta { content, reasoning }
+    let id = v["id"].as_str().unwrap_or("").to_string();
+    SseEvent::Delta { content, reasoning, id }
 }
 
 #[cfg(test)]
@@ -128,12 +191,86 @@ mod tests {
     #[test]
     fn trims_key_to_credit_fields() {
         let upstream = json!({"data": {
-            "label": "secret-label", "usage": 1.5, "usage_daily": 0.25, "usage_monthly": 1.5,
-            "limit": 10.0, "limit_remaining": 8.5, "is_free_tier": false
+            "label": "secret-label", "usage": 1.5, "usage_daily": 0.25, "usage_weekly": 0.75,
+            "usage_monthly": 1.5, "limit": 10.0, "limit_remaining": 8.5, "is_free_tier": false
         }});
         assert_eq!(
             trim_key(&upstream),
-            json!({"usage": 1.5, "usage_daily": 0.25, "usage_monthly": 1.5, "limit": 10.0, "limit_remaining": 8.5})
+            json!({"usage": 1.5, "usage_daily": 0.25, "usage_weekly": 0.75, "usage_monthly": 1.5, "limit": 10.0, "limit_remaining": 8.5})
+        );
+    }
+
+    #[test]
+    fn trims_credits_to_total_and_usage() {
+        let upstream = json!({"data": {"total_credits": 70.0, "total_usage": 48.42}});
+        assert_eq!(
+            trim_credits(&upstream),
+            json!({"total_credits": 70.0, "total_usage": 48.42})
+        );
+        let with_grant = json!({"data": {
+            "total_credits": 70.0, "total_usage": 48.42,
+            "grant_credits": 5.0, "grant_usage": 1.25, "extra": "ignored"
+        }});
+        assert_eq!(
+            trim_credits(&with_grant),
+            json!({
+                "total_credits": 70.0, "total_usage": 48.42,
+                "grant_credits": 5.0, "grant_usage": 1.25
+            })
+        );
+    }
+
+    #[test]
+    fn trims_activity_rows_to_nine_fields() {
+        let upstream = json!({"data": [
+            {
+                "date": "2026-12-28", "model": "m/one", "provider_name": "Provider One",
+                "requests": 2, "prompt_tokens": 10, "completion_tokens": 5,
+                "reasoning_tokens": 1, "cached_tokens": 3, "usage": 0.01,
+                "endpoint_id": "ep", "byok_usage_inference": 0, "model_permaslug": "m/one"
+            },
+            {
+                "date": "2026-12-27", "model": "m/two", "provider_name": "Provider Two",
+                "requests": 1, "prompt_tokens": 7, "completion_tokens": 2,
+                "reasoning_tokens": 0, "cached_tokens": 0, "usage": 0.002
+            }
+        ]});
+        assert_eq!(
+            trim_activity(&upstream),
+            vec![
+                json!({
+                    "date": "2026-12-28", "model": "m/one", "provider_name": "Provider One",
+                    "requests": 2, "prompt_tokens": 10, "completion_tokens": 5,
+                    "reasoning_tokens": 1, "cached_tokens": 3, "usage": 0.01
+                }),
+                json!({
+                    "date": "2026-12-27", "model": "m/two", "provider_name": "Provider Two",
+                    "requests": 1, "prompt_tokens": 7, "completion_tokens": 2,
+                    "reasoning_tokens": 0, "cached_tokens": 0, "usage": 0.002
+                })
+            ]
+        );
+        assert_eq!(trim_activity(&json!({})), Vec::<Value>::new());
+    }
+
+    #[test]
+    fn trims_generation_detail_to_fourteen_fields() {
+        let upstream = json!({"data": {
+            "id": "gen-abc", "model": "m/one", "provider_name": "Provider One",
+            "created_at": "2026-12-29T10:00:00Z", "latency": 1.2, "generation_time": 0.8,
+            "finish_reason": "stop", "tokens_prompt": 10, "tokens_completion": 5,
+            "tokens_reasoning": 2, "usage": 0.01, "streamed": true, "cancelled": false,
+            "is_byok": false, "request_id": "req-1", "extra": "ignored"
+        }});
+        assert_eq!(
+            trim_generation(&upstream),
+            json!({
+                "id": "gen-abc", "model": "m/one", "provider_name": "Provider One",
+                "created_at": "2026-12-29T10:00:00Z", "latency": 1.2, "generation_time": 0.8,
+                "finish_reason": "stop", "tokens_prompt": 10, "tokens_completion": 5,
+                "tokens_reasoning": 2, "usage": 0.01, "streamed": true, "cancelled": false,
+                "is_byok": false
+            })
         );
     }
 
@@ -141,11 +278,15 @@ mod tests {
     fn parses_sse_events() {
         assert_eq!(
             parse_event("data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}"),
-            SseEvent::Delta { content: "Hi".into(), reasoning: String::new() }
+            SseEvent::Delta { content: "Hi".into(), reasoning: String::new(), id: String::new() }
+        );
+        assert_eq!(
+            parse_event("data: {\"id\":\"gen-abc\",\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}"),
+            SseEvent::Delta { content: "Hi".into(), reasoning: String::new(), id: "gen-abc".into() }
         );
         assert_eq!(
             parse_event("data: {\"choices\":[{\"delta\":{\"content\":\"\",\"reasoning\":\"think\"}}]}"),
-            SseEvent::Delta { content: String::new(), reasoning: "think".into() }
+            SseEvent::Delta { content: String::new(), reasoning: "think".into(), id: String::new() }
         );
         assert_eq!(
             parse_event(

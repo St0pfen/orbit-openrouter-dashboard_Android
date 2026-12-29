@@ -12,6 +12,7 @@ use openrouter_mobile::{app, AppState};
 
 const TOKEN: &str = "test-token";
 const KEY: &str = "test-key";
+const MGMT_KEY: &str = "mgmt-test-key";
 
 const SSE: &str = concat!(
     "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n",
@@ -51,7 +52,7 @@ async fn mock_key(State(()): State<()>, h: HeaderMap) -> Response {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     Json(json!({"data": {
-        "label": "secret-label", "usage": 1.5, "usage_daily": 0.25, "usage_monthly": 1.5,
+        "label": "secret-label", "usage": 1.5, "usage_daily": 0.25, "usage_weekly": 0.75, "usage_monthly": 1.5,
         "limit": 10.0, "limit_remaining": 8.5, "is_free_tier": false, "rate_limit": {}
     }}))
     .into_response()
@@ -75,10 +76,73 @@ async fn mock_chat(State(()): State<()>, h: HeaderMap, Json(body): Json<Value>) 
     ([(header::CONTENT_TYPE, "text/event-stream")], SSE).into_response()
 }
 
+async fn mock_credits(State(()): State<()>, h: HeaderMap) -> Response {
+    if !authorized(&h) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    Json(json!({"data": {"total_credits": 70.0, "total_usage": 48.42, "extra": "ignored"}}))
+        .into_response()
+}
+
+async fn mock_activity(State(()): State<()>, h: HeaderMap) -> Response {
+    let is_mgmt = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
+        == Some("Bearer mgmt-test-key");
+    if !is_mgmt {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": {
+                "message": "Only management keys can fetch activity for an account",
+                "code": 403
+            }})),
+        )
+            .into_response();
+    }
+    Json(json!({"data": [
+        {
+            "date": "2026-12-28 00:00:00", "model_permaslug": "deepseek/deepseek-v4.1-flash-20261214",
+            "endpoint_id": "22a1dad1", "usage": 0.009724, "byok_usage_inference": 0,
+            "requests": 30, "prompt_tokens": 2089905, "completion_tokens": 7115,
+            "reasoning_tokens": 2765, "cached_tokens": 2023360, "byok_requests": 0,
+            "model": "deepseek/deepseek-v4.1-flash-1214", "provider_name": "deepseek"
+        },
+        {
+            "date": "2026-12-27", "model": "m/two", "provider_name": "Provider Two",
+            "requests": 1, "prompt_tokens": 7, "completion_tokens": 2,
+            "reasoning_tokens": 0, "cached_tokens": 0, "usage": 0.002
+        }
+    ]}))
+    .into_response()
+}
+
+async fn mock_generation(
+    State(()): State<()>,
+    h: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    if !authorized(&h) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if q.get("id").map(String::as_str) != Some("gen-abc") {
+        return (StatusCode::NOT_FOUND, Json(json!({"error": {"message": "not found"}})))
+            .into_response();
+    }
+    Json(json!({"data": {
+        "id": "gen-abc", "model": "m/one", "provider_name": "Provider One",
+        "created_at": "2026-12-29T10:00:00Z", "latency": 1.2, "generation_time": 0.8,
+        "finish_reason": "stop", "tokens_prompt": 10, "tokens_completion": 5,
+        "tokens_reasoning": 2, "usage": 0.01, "streamed": true, "cancelled": false,
+        "is_byok": false, "request_id": "req-1", "extra": "ignored"
+    }}))
+    .into_response()
+}
+
 async fn spawn_mock() -> String {
     let router = Router::new()
         .route("/models", get(mock_models))
         .route("/key", get(mock_key))
+        .route("/credits", get(mock_credits))
+        .route("/activity", get(mock_activity))
+        .route("/generation", get(mock_generation))
         .route("/chat/completions", post(mock_chat))
         .with_state(());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -90,6 +154,11 @@ async fn spawn_mock() -> String {
 async fn test_app() -> Router {
     let base = spawn_mock().await;
     app(AppState::new(KEY, base, TOKEN))
+}
+
+async fn test_app_with_mgmt() -> Router {
+    let base = spawn_mock().await;
+    app(AppState::new(KEY, base, TOKEN).with_management_key(MGMT_KEY))
 }
 
 async fn body_json(resp: Response) -> Value {
@@ -161,7 +230,7 @@ async fn key_returns_trimmed_credit_info() {
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(
         body_json(resp).await,
-        json!({"usage": 1.5, "usage_daily": 0.25, "usage_monthly": 1.5, "limit": 10.0, "limit_remaining": 8.5})
+        json!({"usage": 1.5, "usage_daily": 0.25, "usage_weekly": 0.75, "usage_monthly": 1.5, "limit": 10.0, "limit_remaining": 8.5})
     );
 }
 
@@ -206,6 +275,82 @@ async fn chat_passes_upstream_error_through() {
     assert_eq!(
         body_json(resp).await,
         json!({"error": {"message": "bad is not a valid model ID", "code": 400}})
+    );
+}
+
+#[tokio::test]
+async fn credits_returns_trimmed_credits() {
+    let app = test_app().await;
+    let req = Request::builder()
+        .uri("/api/credits")
+        .header("x-access-token", TOKEN)
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_json(resp).await, json!({"total_credits": 70.0, "total_usage": 48.42}));
+}
+
+#[tokio::test]
+async fn activity_without_management_key_returns_400() {
+    let app = test_app().await;
+    let req = Request::builder()
+        .uri("/api/activity")
+        .header("x-access-token", TOKEN)
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(resp).await, json!({"error": "no management key"}));
+}
+
+#[tokio::test]
+async fn activity_with_management_key_returns_trimmed_rows() {
+    let app = test_app_with_mgmt().await;
+    let req = Request::builder()
+        .uri("/api/activity")
+        .header("x-access-token", TOKEN)
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(resp).await,
+        json!([
+            {
+                "date": "2026-12-28 00:00:00", "model": "deepseek/deepseek-v4.1-flash-1214",
+                "provider_name": "deepseek", "requests": 30, "prompt_tokens": 2089905,
+                "completion_tokens": 7115, "reasoning_tokens": 2765, "cached_tokens": 2023360,
+                "usage": 0.009724
+            },
+            {
+                "date": "2026-12-27", "model": "m/two", "provider_name": "Provider Two",
+                "requests": 1, "prompt_tokens": 7, "completion_tokens": 2,
+                "reasoning_tokens": 0, "cached_tokens": 0, "usage": 0.002
+            }
+        ])
+    );
+}
+
+#[tokio::test]
+async fn generation_returns_trimmed_detail() {
+    let app = test_app().await;
+    let req = Request::builder()
+        .uri("/api/generation?id=gen-abc")
+        .header("x-access-token", TOKEN)
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(resp).await,
+        json!({
+            "id": "gen-abc", "model": "m/one", "provider_name": "Provider One",
+            "created_at": "2026-12-29T10:00:00Z", "latency": 1.2, "generation_time": 0.8,
+            "finish_reason": "stop", "tokens_prompt": 10, "tokens_completion": 5,
+            "tokens_reasoning": 2, "usage": 0.01, "streamed": true, "cancelled": false,
+            "is_byok": false
+        })
     );
 }
 

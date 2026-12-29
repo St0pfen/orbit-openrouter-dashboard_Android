@@ -1,10 +1,12 @@
 const $ = (s) => document.querySelector(s);
-const TOKEN_KEY = 'orm.token', CONV_KEY = 'orm.convs', CUR_KEY = 'orm.cur', MODEL_KEY = 'orm.model';
+const TOKEN_KEY = 'orm.token', CONV_KEY = 'orm.convs', CUR_KEY = 'orm.cur', MODEL_KEY = 'orm.model', LOG_KEY = 'orm.logs';
 let token = localStorage.getItem(TOKEN_KEY) || '', models = [];
 let convs = JSON.parse(localStorage.getItem(CONV_KEY) || '[]');
+let logs = JSON.parse(localStorage.getItem(LOG_KEY) || '[]');
+if (!Array.isArray(logs)) logs = [];
 let curId = localStorage.getItem(CUR_KEY), model = localStorage.getItem(MODEL_KEY) || '';
 let abort = null, streaming = false, afterToken = null, sheetMode = '';
-let streamSeq = 0, activeStream = 0;
+let streamSeq = 0, activeStream = 0, cancelStream = null, activeLog = null;
 const TAURI = !!(window.__TAURI__ && window.__TAURI__.core);
 const invoke = TAURI ? window.__TAURI__.core.invoke : null;
 const chatEl = $('#chat'), input = $('#input'), sendBtn = $('#send'), sheet = $('#sheet');
@@ -146,6 +148,7 @@ function div(cls, text) {
 }
 function openSheet(title, mode) {
   sheetMode = mode;
+  activeLog = null;
   $('#sheetTitle').textContent = title;
   $('#search').hidden = mode !== 'models';
   $('#search').value = '';
@@ -182,7 +185,20 @@ function fillSheet() {
       b.onclick = () => { model = m.id; save(); setModelLabel(); sheet.close(); };
       body.append(b);
     }
+  } else if (sheetMode === 'credits') {
+    renderCredits(body);
+  } else if (sheetMode === 'activity') {
+    renderActivity(body);
+  } else if (sheetMode === 'logs') {
+    renderLogs(body);
   } else {
+    for (const [title, mode] of [['Credits', 'credits'], ['Activity', 'activity'], ['Logs', 'logs']]) {
+      const b = document.createElement('button');
+      b.className = 'row';
+      b.textContent = title;
+      b.onclick = () => openSheet(title, mode);
+      body.append(b);
+    }
     const n = document.createElement('button');
     n.className = 'row';
     n.textContent = '+ New chat';
@@ -206,6 +222,246 @@ function fillSheet() {
     }
   }
 }
+// ---- observability: credits / activity / logs ----
+async function fetchJson(path) {
+  const r = await fetch(path, { headers: hdr() });
+  if (!r.ok) {
+    let msg = 'HTTP ' + r.status;
+    try {
+      const j = await r.json();
+      msg = (j && j.error && j.error.message) || (typeof j.error === 'string' ? j.error : '') || msg;
+    } catch {}
+    const err = new Error(msg);
+    err.status = r.status;
+    throw err;
+  }
+  return r.json();
+}
+function money(v, digits) { return '$' + Number(v || 0).toFixed(digits == null ? 4 : digits); }
+
+async function renderCredits(body) {
+  body.append(div('sheet-note', 'Loading…'));
+  try {
+    let c, k;
+    if (TAURI) {
+      [c, k] = await Promise.all([invoke('credits'), invoke('key_info')]);
+    } else {
+      [c, k] = await Promise.all([fetchJson('/api/credits'), fetchJson('/api/key')]);
+    }
+    if (sheetMode !== 'credits') return;
+    body.innerHTML = '';
+    const total = Number(c.total_credits || 0), used = Number(c.total_usage || 0);
+    body.append(div('credits-big', '$' + (total - used).toFixed(2)));
+    body.append(div('sheet-note', 'remaining'));
+    body.append(div('kv-line', 'used ' + money(used, 2) + ' / total ' + money(total, 2)));
+    body.append(div(
+      'kv-line',
+      'today ' + money(k.usage_daily, 2) + ' · week ' + money(k.usage_weekly, 2) + ' · month ' + money(k.usage_monthly, 2)
+    ));
+    const limitLine = k.limit != null
+      ? 'key limit ' + money(k.limit, 2) + (k.limit_remaining != null ? ' · ' + money(k.limit_remaining, 2) + ' left' : '')
+      : 'key limit: none';
+    body.append(div('kv-line', limitLine));
+  } catch (e) {
+    if (sheetMode !== 'credits') return;
+    body.innerHTML = '';
+    body.append(div('sheet-note err', String((e && e.message) || e)));
+  }
+}
+
+function aggregateActivity(rows) {
+  const byDate = new Map();
+  for (const r of rows) {
+    const day = String(r.date || '').slice(0, 10);
+    if (!byDate.has(day)) byDate.set(day, { date: day, requests: 0, tokens: 0, usage: 0, models: [] });
+    const g = byDate.get(day);
+    g.requests += Number(r.requests || 0);
+    g.tokens += Number(r.prompt_tokens || 0) + Number(r.completion_tokens || 0);
+    g.usage += Number(r.usage || 0);
+    g.models.push(r);
+  }
+  const days = [...byDate.values()].sort((a, b) => b.date.localeCompare(a.date));
+  for (const d of days) d.models.sort((a, b) => String(a.model || '').localeCompare(String(b.model || '')));
+  return days;
+}
+
+function renderMgmtForm(body) {
+  body.append(div(
+    'sheet-note',
+    'Activity needs an OpenRouter management key (openrouter.ai → Settings → Management Keys). It is stored separately from the API key.'
+  ));
+  if (!TAURI) body.append(div('sheet-note', 'Preview server: set OPENROUTER_MANAGEMENT_KEY in the server environment and restart it.'));
+  const form = document.createElement('form');
+  form.className = 'mgmt-form';
+  const input = document.createElement('input');
+  input.type = 'password';
+  input.placeholder = 'Management key';
+  input.autocomplete = 'off';
+  input.required = true;
+  const btn = document.createElement('button');
+  btn.type = 'submit';
+  btn.textContent = 'Save';
+  const note = div('sheet-note');
+  form.append(input, btn);
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const key = input.value.trim();
+    if (!key) return;
+    if (!TAURI) {
+      note.textContent = 'Set OPENROUTER_MANAGEMENT_KEY on the preview server and restart it.';
+      return;
+    }
+    btn.disabled = true;
+    try {
+      await invoke('save_mgmt_key', { key });
+      openSheet('Activity', 'activity');
+    } catch (err) {
+      note.textContent = String((err && err.message) || err);
+      btn.disabled = false;
+    }
+  };
+  body.append(form, note);
+}
+
+async function renderActivity(body) {
+  body.append(div('sheet-note', 'Loading…'));
+  try {
+    if (TAURI && !(await invoke('has_mgmt_key'))) {
+      if (sheetMode !== 'activity') return;
+      body.innerHTML = '';
+      renderMgmtForm(body);
+      return;
+    }
+    let rows;
+    if (TAURI) {
+      rows = await invoke('activity');
+    } else {
+      const r = await fetch('/api/activity', { headers: hdr() });
+      if (!r.ok) {
+        let j = {};
+        try { j = await r.json(); } catch {}
+        if (r.status === 400 && j.error === 'no management key') {
+          if (sheetMode !== 'activity') return;
+          body.innerHTML = '';
+          renderMgmtForm(body);
+          return;
+        }
+        throw new Error((j.error && j.error.message) || (typeof j.error === 'string' ? j.error : '') || ('HTTP ' + r.status));
+      }
+      rows = await r.json();
+    }
+    if (sheetMode !== 'activity') return;
+    rows = Array.isArray(rows) ? rows : [];
+    body.innerHTML = '';
+    const days = aggregateActivity(rows);
+    const totReq = rows.reduce((s, r) => s + Number(r.requests || 0), 0);
+    const totTok = rows.reduce((s, r) => s + Number(r.prompt_tokens || 0) + Number(r.completion_tokens || 0), 0);
+    const totCost = rows.reduce((s, r) => s + Number(r.usage || 0), 0);
+    body.append(div('activity-sum', '30 days · ' + totReq + ' req · ' + totTok + ' tok · ' + money(totCost)));
+    if (!days.length) body.append(div('sheet-note', 'No activity in the last 30 days.'));
+    for (const d of days) {
+      body.append(div('day-head', d.date + ' · ' + d.requests + ' req · ' + d.tokens + ' tok · ' + money(d.usage)));
+      for (const r of d.models) {
+        const tok = Number(r.prompt_tokens || 0) + Number(r.completion_tokens || 0);
+        body.append(div(
+          'act-row',
+          d.date + ' · ' + (r.model || '') + ' · ' + Number(r.requests || 0) + ' req · ' + tok + ' tok · ' + money(r.usage)
+        ));
+      }
+    }
+  } catch (e) {
+    if (sheetMode !== 'activity') return;
+    body.innerHTML = '';
+    body.append(div('sheet-note err', String((e && e.message) || e)));
+  }
+}
+
+function saveLogs() {
+  localStorage.setItem(LOG_KEY, JSON.stringify(logs));
+}
+function addLog(entry) {
+  logs.unshift(entry);
+  if (logs.length > 200) logs.length = 200;
+  saveLogs();
+}
+function logRowText(e) {
+  const d = new Date(e.ts || Date.now());
+  const p = (n) => String(n).padStart(2, '0');
+  const when = p(d.getDate()) + '.' + p(d.getMonth() + 1) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+  const parts = [when, e.model || ''];
+  if (e.tokens != null) parts.push(e.tokens + ' tok');
+  if (e.cost != null) parts.push(money(e.cost));
+  return parts.filter(Boolean).join(' · ');
+}
+function logSection(title, text) {
+  const d = document.createElement('div');
+  d.className = 'log-section';
+  d.append(div('section-title', title), div('log-text', text || ''));
+  return d;
+}
+function renderLogs(body) {
+  if (activeLog) {
+    renderLogDetail(body, activeLog);
+    return;
+  }
+  if (!logs.length) {
+    body.append(div('sheet-note', 'No logged chats yet.'));
+    return;
+  }
+  for (const e of logs) {
+    const b = document.createElement('button');
+    b.className = 'row log-row';
+    b.textContent = logRowText(e);
+    b.onclick = () => { activeLog = e; fillSheet(); };
+    body.append(b);
+  }
+}
+async function renderLogDetail(body, e) {
+  const back = document.createElement('button');
+  back.className = 'row';
+  back.textContent = '← Logs';
+  back.onclick = () => { activeLog = null; fillSheet(); };
+  body.append(back);
+  body.append(logSection('Prompt', e.prompt));
+  body.append(logSection('Reply', e.reply));
+  if (e.reasoning) body.append(logSection('Reasoning', e.reasoning));
+  const meta = [];
+  if (e.tokens != null) meta.push(e.tokens + ' tok');
+  if (e.cost != null) meta.push(money(e.cost));
+  if (e.ms != null) meta.push(e.ms + ' ms');
+  if (meta.length) body.append(logSection('Usage', meta.join(' · ')));
+  const server = div('log-server');
+  body.append(div('section-title', 'Server'), server);
+  if (!e.id) {
+    server.textContent = 'No generation id in this log entry.';
+    return;
+  }
+  server.textContent = 'Loading…';
+  try {
+    let g;
+    if (TAURI) g = await invoke('generation', { id: e.id });
+    else g = await fetchJson('/api/generation?id=' + encodeURIComponent(e.id));
+    if (activeLog !== e) return;
+    server.innerHTML = '';
+    const fields = [
+      ['id', g.id], ['model', g.model], ['provider', g.provider_name],
+      ['created', g.created_at], ['finish', g.finish_reason],
+      ['latency', g.latency], ['generation time', g.generation_time],
+      ['tokens', [g.tokens_prompt, g.tokens_completion, g.tokens_reasoning].map((v) => v == null ? '-' : v).join(' / ') + ' (prompt/completion/reasoning)'],
+      ['cost', g.usage != null ? money(g.usage, 6) : null],
+      ['streamed', g.streamed], ['cancelled', g.cancelled], ['byok', g.is_byok],
+    ];
+    for (const [k, v] of fields) {
+      if (v == null) continue;
+      server.append(div('kv-line', k + ': ' + v));
+    }
+  } catch (err) {
+    if (activeLog !== e) return;
+    server.innerHTML = '';
+    server.append(div('sheet-note err', String((err && err.message) || err)));
+  }
+}
+
 function newChat() {
   const c = { id: Date.now().toString(36), messages: [] };
   convs.unshift(c);
@@ -262,15 +518,19 @@ async function send() {
   save();
   abort = TAURI ? null : new AbortController();
   setStreaming(true);
-  let failed = false;
+  let failed = false, streamCancelled = false, streamGenId = '';
+  const startedAt = Date.now();
+  cancelStream = () => { streamCancelled = true; };
   try {
     if (TAURI) {
       activeStream = ++streamSeq;
       let streamErr = null;
       const ch = new window.__TAURI__.core.Channel();
       ch.onmessage = (ev) => {
-        if (ev.type === 'delta') applyDelta(msg, node, ev.content, ev.reasoning);
-        else if (ev.type === 'finish') applyFinish(msg, node, ev.usage);
+        if (ev.type === 'delta') {
+          if (ev.id) streamGenId = ev.id;
+          applyDelta(msg, node, ev.content, ev.reasoning);
+        } else if (ev.type === 'finish') applyFinish(msg, node, ev.usage);
         else if (ev.type === 'error') streamErr = streamErr || new Error(ev.message || 'stream error');
       };
       await invoke('chat', { model, messages: payload, streamId: activeStream, onEvent: ch });
@@ -300,6 +560,7 @@ async function send() {
           let ev;
           try { ev = JSON.parse(p); } catch { continue; }
           if (ev.error) throw new Error(ev.error.message || 'stream error');
+          if (ev.id) streamGenId = ev.id;
           const d = (ev.choices && ev.choices[0] && ev.choices[0].delta) || {};
           applyDelta(msg, node, d.content, d.reasoning);
           if (ev.usage) applyFinish(msg, node, ev.usage);
@@ -326,12 +587,28 @@ async function send() {
     }
   } finally {
     abort = null;
+    cancelStream = null;
     setStreaming(false);
     if (!failed) {
+      const hasContent = !!(msg.content || msg.reasoning);
       if (!msg.content && !msg.reasoning) msg.content = '(no content)';
       save();
       render();
       refreshKey();
+      if (!streamCancelled && hasContent) {
+        addLog({
+          id: streamGenId,
+          ts: Date.now(),
+          model,
+          prompt: text,
+          reply: msg.content,
+          reasoning: msg.reasoning,
+          tokens: msg.usage && msg.usage.total_tokens != null ? msg.usage.total_tokens : null,
+          cost: msg.usage && msg.usage.cost != null ? msg.usage.cost : null,
+          ms: Date.now() - startedAt,
+        });
+        if (sheet.open && sheetMode === 'logs' && !activeLog) fillSheet();
+      }
     }
     input.focus();
   }
@@ -342,6 +619,7 @@ function autoGrow() {
 }
 sendBtn.onclick = () => {
   if (!streaming) return send();
+  if (cancelStream) cancelStream();
   if (TAURI) invoke('cancel_chat', { streamId: activeStream });
   else if (abort) abort.abort();
 };

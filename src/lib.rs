@@ -10,6 +10,7 @@ pub struct AppState {
     pub api_key: String,
     pub base_url: String,
     pub token: String,
+    pub management_key: Option<String>,
 }
 
 impl AppState {
@@ -23,7 +24,16 @@ impl AppState {
             api_key: api_key.into(),
             base_url: base_url.into().trim_end_matches('/').to_string(),
             token: token.into(),
+            management_key: None,
         }
+    }
+
+    /// Sets the separate OpenRouter management key used for GET /activity.
+    pub fn with_management_key(mut self, key: impl Into<String>) -> Self {
+        let key = key.into();
+        let key = key.trim();
+        self.management_key = if key.is_empty() { None } else { Some(key.to_string()) };
+        self
     }
 }
 

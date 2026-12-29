@@ -1,6 +1,9 @@
 use crate::keystore::{clear_key as remove_key_file, read_key, write_key};
 use crate::stream_logic::{error_message, pump, StreamEvent};
 use futures_util::StreamExt;
+use openrouter_mobile::openrouter::{
+    trim_activity, trim_credits, trim_generation, trim_key, trim_models,
+};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -15,11 +18,12 @@ pub struct AppState {
     client: reqwest::Client,
     base_url: String,
     key_path: PathBuf,
+    mgmt_key_path: PathBuf,
     cancels: Mutex<HashMap<u32, Arc<AtomicBool>>>,
 }
 
 impl AppState {
-    fn new(key_path: PathBuf) -> Self {
+    fn new(key_path: PathBuf, mgmt_key_path: PathBuf) -> Self {
         let client = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(10))
             .build()
@@ -28,6 +32,7 @@ impl AppState {
             client,
             base_url: DEFAULT_BASE_URL.to_string(),
             key_path,
+            mgmt_key_path,
             cancels: Mutex::new(HashMap::new()),
         }
     }
@@ -64,10 +69,13 @@ fn clear_key(state: State<AppState>) -> Result<(), String> {
     remove_key_file(&state.key_path).map_err(|e| format!("clear key failed: {e}"))
 }
 
-async fn get_json(state: &AppState, path: &str) -> Result<Value, String> {
-    let key = state.key()?;
+async fn get_json_with_key(
+    state: &AppState,
+    path: &str,
+    key: &str,
+) -> Result<Value, String> {
     let resp = state
-        .request(reqwest::Method::GET, path, &key)
+        .request(reqwest::Method::GET, path, key)
         .send()
         .await
         .map_err(|e| format!("upstream request failed: {e}"))?;
@@ -82,16 +90,85 @@ async fn get_json(state: &AppState, path: &str) -> Result<Value, String> {
     serde_json::from_str(&body).map_err(|_| "invalid upstream response".to_string())
 }
 
+async fn get_json(state: &AppState, path: &str) -> Result<Value, String> {
+    let key = state.key()?;
+    get_json_with_key(state, path, &key).await
+}
+
+fn encode_query(v: &str) -> String {
+    v.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
 #[tauri::command]
 async fn models(state: State<'_, AppState>) -> Result<Vec<Value>, String> {
     let v = get_json(&state, "/models").await?;
-    Ok(openrouter_mobile::openrouter::trim_models(&v))
+    Ok(trim_models(&v))
 }
 
 #[tauri::command]
 async fn key_info(state: State<'_, AppState>) -> Result<Value, String> {
     let v = get_json(&state, "/key").await?;
-    Ok(openrouter_mobile::openrouter::trim_key(&v))
+    Ok(trim_key(&v))
+}
+
+#[tauri::command]
+async fn credits(state: State<'_, AppState>) -> Result<Value, String> {
+    let v = get_json(&state, "/credits").await?;
+    Ok(trim_credits(&v))
+}
+
+#[tauri::command]
+async fn activity(state: State<'_, AppState>) -> Result<Vec<Value>, String> {
+    let mgmt = read_key(&state.mgmt_key_path).ok_or_else(|| "no management key".to_string())?;
+    let v = get_json_with_key(&state, "/activity", &mgmt).await?;
+    Ok(trim_activity(&v))
+}
+
+#[tauri::command]
+async fn generation(state: State<'_, AppState>, id: String) -> Result<Value, String> {
+    let path = format!("/generation?id={}", encode_query(&id));
+    let v = get_json(&state, &path).await?;
+    Ok(trim_generation(&v))
+}
+
+#[tauri::command]
+fn has_mgmt_key(state: State<AppState>) -> bool {
+    read_key(&state.mgmt_key_path).is_some()
+}
+
+#[tauri::command]
+async fn save_mgmt_key(state: State<'_, AppState>, key: String) -> Result<(), String> {
+    let key = key.trim();
+    if key.is_empty() {
+        return Err("empty management key".to_string());
+    }
+    // Validate against GET /key: it must report is_management_key true.
+    let resp = state
+        .request(reqwest::Method::GET, "/key", key)
+        .send()
+        .await
+        .map_err(|e| format!("upstream request failed: {e}"))?;
+    let status = resp.status();
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("upstream read failed: {e}"))?;
+    if !status.is_success() {
+        return Err(error_message(status.as_u16(), &body));
+    }
+    let v: Value =
+        serde_json::from_str(&body).map_err(|_| "invalid upstream response".to_string())?;
+    if v["data"]["is_management_key"] != json!(true) {
+        return Err("not a management key".to_string());
+    }
+    write_key(&state.mgmt_key_path, key).map_err(|e| format!("save management key failed: {e}"))
 }
 
 #[tauri::command]
@@ -158,8 +235,8 @@ fn cancel_chat(state: State<AppState>, stream_id: u32) {
 pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
-            let key_path = app.path().app_config_dir()?.join("key");
-            app.manage(AppState::new(key_path));
+            let dir = app.path().app_config_dir()?;
+            app.manage(AppState::new(dir.join("key"), dir.join("mgmt_key")));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -168,6 +245,11 @@ pub fn run() {
             clear_key,
             models,
             key_info,
+            credits,
+            activity,
+            generation,
+            has_mgmt_key,
+            save_mgmt_key,
             chat,
             cancel_chat
         ])

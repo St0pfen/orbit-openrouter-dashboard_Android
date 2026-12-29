@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum StreamEvent {
-    Delta { content: String, reasoning: String },
+    Delta { content: String, reasoning: String, id: String },
     Finish { finish_reason: String, usage: Value },
     Error { message: String },
     Done,
@@ -17,7 +17,7 @@ pub enum StreamEvent {
 /// because the stream loop always emits exactly one `Done` at the end.
 pub fn map_event(ev: SseEvent) -> Option<StreamEvent> {
     match ev {
-        SseEvent::Delta { content, reasoning } => Some(StreamEvent::Delta { content, reasoning }),
+        SseEvent::Delta { content, reasoning, id } => Some(StreamEvent::Delta { content, reasoning, id }),
         SseEvent::Finish { finish_reason, usage: _ } if finish_reason == "error" => {
             Some(StreamEvent::Error { message: "stream ended with error".to_string() })
         }
@@ -110,10 +110,11 @@ mod tests {
         assert_eq!(
             serde_json::to_value(map_event(SseEvent::Delta {
                 content: "Hi".into(),
-                reasoning: "think".into()
+                reasoning: "think".into(),
+                id: "gen-abc".into(),
             }))
             .unwrap(),
-            json!({"type": "delta", "content": "Hi", "reasoning": "think"})
+            json!({"type": "delta", "content": "Hi", "reasoning": "think", "id": "gen-abc"})
         );
         assert_eq!(
             serde_json::to_value(map_event(SseEvent::Finish {
@@ -160,8 +161,8 @@ mod tests {
         let cancelled = AtomicBool::new(false);
         let events = collect(
             vec![
-                Ok(b"data: {\"choices\":[{\"delta\":{\"reasoning\":\"hmm\"}}]}\n\n".to_vec()),
-                Ok(b"data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n".to_vec()),
+                Ok(b"data: {\"id\":\"gen-xyz\",\"choices\":[{\"delta\":{\"reasoning\":\"hmm\"}}]}\n\n".to_vec()),
+                Ok(b"data: {\"id\":\"gen-xyz\",\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n".to_vec()),
                 Ok(b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"total_tokens\":7}}\n".to_vec()),
                 Ok(b"data: [DONE]\n".to_vec()),
             ],
@@ -171,8 +172,8 @@ mod tests {
         assert_eq!(
             events,
             vec![
-                json!({"type": "delta", "content": "", "reasoning": "hmm"}),
-                json!({"type": "delta", "content": "Hi", "reasoning": ""}),
+                json!({"type": "delta", "content": "", "reasoning": "hmm", "id": "gen-xyz"}),
+                json!({"type": "delta", "content": "Hi", "reasoning": "", "id": "gen-xyz"}),
                 json!({"type": "finish", "finish_reason": "stop", "usage": {"total_tokens": 7}}),
                 json!({"type": "done"}),
             ]
@@ -194,7 +195,7 @@ mod tests {
         assert_eq!(
             events,
             vec![
-                json!({"type": "delta", "content": "Hi", "reasoning": ""}),
+                json!({"type": "delta", "content": "Hi", "reasoning": "", "id": ""}),
                 json!({"type": "error", "message": "provider died"}),
                 json!({"type": "done"}),
             ]
@@ -214,7 +215,7 @@ mod tests {
         assert_eq!(
             events,
             vec![
-                json!({"type": "delta", "content": "Grüße", "reasoning": ""}),
+                json!({"type": "delta", "content": "Grüße", "reasoning": "", "id": ""}),
                 json!({"type": "done"}),
             ]
         );
