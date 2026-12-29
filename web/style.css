@@ -9,6 +9,19 @@
   --assistant: #ffffff;
   --err: #b91c1c;
   --accent: #2563eb;
+  /* glass v1.5: light theme — white glass, dark hairlines */
+  --glass: rgba(255, 255, 255, 0.76);
+  --glass-strong: rgba(255, 255, 255, 0.88);
+  --glass-border: rgba(0, 0, 0, 0.07);
+  --glass-hi: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  --glass-sheen: rgba(255, 255, 255, 0.5);
+  --glass-shadow: 0 12px 32px rgba(15, 23, 42, 0.16);
+  --blur: blur(20px) saturate(150%);
+  --blur-lg: blur(26px) saturate(160%);
+  --ambient:
+    radial-gradient(65% 50% at 15% 0%, rgba(37, 99, 235, 0.13), transparent 70%),
+    radial-gradient(60% 50% at 95% 12%, rgba(139, 92, 246, 0.11), transparent 70%),
+    radial-gradient(75% 55% at 50% 105%, rgba(14, 165, 233, 0.11), transparent 70%);
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -22,6 +35,19 @@
     --assistant: #171b21;
     --err: #f87171;
     --accent: #60a5fa;
+    /* glass v1.5: dark theme — mostly opaque dark glass, white hairlines */
+    --glass: rgba(23, 27, 33, 0.72);
+    --glass-strong: rgba(23, 27, 33, 0.80);
+    --glass-border: rgba(255, 255, 255, 0.14);
+    --glass-hi: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+    --glass-sheen: rgba(255, 255, 255, 0.08);
+    --glass-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+    --blur: blur(20px) saturate(150%);
+    --blur-lg: blur(28px) saturate(170%);
+    --ambient:
+      radial-gradient(65% 50% at 15% 0%, rgba(37, 99, 235, 0.36), transparent 70%),
+      radial-gradient(60% 50% at 95% 12%, rgba(139, 92, 246, 0.26), transparent 70%),
+      radial-gradient(75% 55% at 50% 105%, rgba(14, 165, 233, 0.26), transparent 70%);
   }
 }
 
@@ -29,6 +55,7 @@
 [hidden] { display: none !important; }
 
 html, body { height: 100%; margin: 0; }
+html { background: var(--bg); }
 body {
   display: flex;
   flex-direction: column;
@@ -36,7 +63,9 @@ body {
   height: 100dvh;
   max-width: 720px;
   margin: 0 auto;
-  background: var(--bg);
+  background-color: var(--bg);
+  background-image: var(--ambient);
+  background-attachment: fixed;
   color: var(--fg);
   font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   -webkit-text-size-adjust: 100%;
@@ -51,13 +80,16 @@ header {
   gap: 8px;
   padding: 8px 12px;
   padding-top: calc(8px + env(safe-area-inset-top));
-  background: var(--bg);
-  border-bottom: 1px solid var(--line);
+  background: var(--glass);
+  -webkit-backdrop-filter: var(--blur);
+  backdrop-filter: var(--blur);
+  border-bottom: 1px solid var(--glass-border);
+  box-shadow: var(--glass-hi);
 }
 
 .pill {
-  border: 1px solid var(--line);
-  background: var(--bg2);
+  border: 1px solid var(--glass-border);
+  background: var(--glass);
   color: var(--fg);
   border-radius: 999px;
   padding: 7px 12px;
@@ -136,8 +168,11 @@ main {
 }
 .msg.assistant {
   align-self: flex-start;
-  background: var(--assistant);
-  border: 1px solid var(--line);
+  background: var(--glass);
+  border: 1px solid var(--glass-border);
+  -webkit-backdrop-filter: var(--blur);
+  backdrop-filter: var(--blur);
+  box-shadow: var(--glass-hi);
   border-bottom-left-radius: 4px;
 }
 .msg.error {
@@ -241,10 +276,10 @@ main {
   padding: 4px 4px 8px;
 }
 .chip {
-  border: 1px solid var(--line);
+  border: 1px solid var(--glass-border);
   border-radius: 999px;
   padding: 4px 10px;
-  background: var(--bg2);
+  background: var(--glass);
   color: var(--fg);
   font: inherit;
   font-size: 12px;
@@ -271,8 +306,11 @@ footer {
   gap: 8px;
   padding: 8px 12px;
   padding-bottom: calc(8px + env(safe-area-inset-bottom));
-  background: var(--bg);
-  border-top: 1px solid var(--line);
+  background: var(--glass);
+  -webkit-backdrop-filter: var(--blur);
+  backdrop-filter: var(--blur);
+  border-top: 1px solid var(--glass-border);
+  box-shadow: var(--glass-hi);
 }
 textarea {
   flex: 1;
@@ -280,9 +318,9 @@ textarea {
   min-height: 40px;
   max-height: 140px;
   padding: 9px 12px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--glass-border);
   border-radius: 12px;
-  background: var(--bg2);
+  background: var(--glass);
   color: var(--fg);
   font: inherit;
   font-size: 16px;
@@ -309,14 +347,22 @@ dialog {
   max-width: 720px;
   max-height: 82dvh;
   padding: 0 0 calc(8px + env(safe-area-inset-bottom));
-  border: 1px solid var(--line);
+  border: 1px solid var(--glass-border);
+  border-bottom: 0;
   border-radius: 16px 16px 0 0;
-  background: var(--bg2);
+  background: var(--glass-strong);
+  -webkit-backdrop-filter: var(--blur-lg);
+  backdrop-filter: var(--blur-lg);
+  box-shadow: var(--glass-hi), var(--glass-shadow);
   color: var(--fg);
   overflow: hidden;
 }
 dialog[open] { display: flex; flex-direction: column; }
-dialog::backdrop { background: rgba(0, 0, 0, 0.5); }
+dialog::backdrop {
+  background: rgba(0, 0, 0, 0.55);
+  -webkit-backdrop-filter: blur(2px);
+  backdrop-filter: blur(2px);
+}
 .sheet-head {
   display: flex;
   align-items: center;
@@ -327,9 +373,9 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.5); }
 #search {
   margin: 10px 12px;
   padding: 9px 12px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--glass-border);
   border-radius: 10px;
-  background: var(--bg);
+  background: var(--glass);
   color: var(--fg);
   font: inherit;
   font-size: 16px;
@@ -370,9 +416,24 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.5); }
   align-items: center;
   justify-content: center;
   padding: 24px;
-  background: var(--bg);
+  background-color: var(--bg);
+  background-image: var(--ambient);
+  background-attachment: fixed;
 }
-#tokenForm { width: 100%; max-width: 360px; display: flex; flex-direction: column; gap: 12px; }
+#tokenForm {
+  width: 100%;
+  max-width: 360px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 20px;
+  border: 1px solid var(--glass-border);
+  border-radius: 16px;
+  background: var(--glass-strong);
+  -webkit-backdrop-filter: var(--blur-lg);
+  backdrop-filter: var(--blur-lg);
+  box-shadow: var(--glass-hi), var(--glass-shadow);
+}
 #tokenForm h1 { font-size: 20px; margin: 0; }
 #tokenForm p { margin: 0; color: var(--muted); font-size: 14px; }
 #tokenForm input {
@@ -404,7 +465,13 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.5); }
 }
 .sheet-note.err { color: var(--err); }
 .credits-big {
-  padding: 16px 10px 0;
+  margin: 8px 6px 6px;
+  padding: 14px 12px 12px;
+  border: 1px solid var(--glass-border);
+  border-radius: 12px;
+  background-color: var(--glass);
+  background-image: linear-gradient(135deg, var(--glass-sheen), transparent 70%);
+  box-shadow: var(--glass-hi);
   font-size: 34px;
   font-weight: 700;
   letter-spacing: -0.5px;
@@ -466,9 +533,9 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.5); }
   width: calc(100% - 16px);
   margin: 2px 8px 8px;
   padding: 8px 12px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--glass-border);
   border-radius: 10px;
-  background: var(--bg);
+  background: var(--glass);
   color: var(--fg);
   font: inherit;
   font-size: 16px;
@@ -543,9 +610,11 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.5); }
 }
 .stat {
   padding: 8px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  background: var(--bg);
+  border: 1px solid var(--glass-border);
+  border-radius: 12px;
+  background-color: var(--glass);
+  background-image: linear-gradient(135deg, var(--glass-sheen), transparent 70%);
+  box-shadow: var(--glass-hi);
   min-width: 0;
 }
 .stat-val {
@@ -568,8 +637,50 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.5); }
 .account-card {
   margin: 8px 6px 4px;
   padding: 8px 8px 6px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  background: var(--bg);
+  border: 1px solid var(--glass-border);
+  border-radius: 12px;
+  background-color: var(--glass);
+  background-image: linear-gradient(135deg, var(--glass-sheen), transparent 70%);
+  box-shadow: var(--glass-hi);
 }
 .account-card .kv-line { padding: 2px 2px; font-size: 13px; }
+
+/* ---- v1.5 glass fallbacks (opaque solid theme colours, no blur) ---- */
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  :root {
+    --glass: var(--bg2);
+    --glass-strong: var(--bg2);
+    --glass-border: var(--line);
+    --glass-hi: inset 0 0 0 0 transparent;
+    --glass-sheen: transparent;
+    --glass-shadow: none;
+    --blur: none;
+    --blur-lg: none;
+    --ambient: none;
+  }
+  .credits-big, .stat, .account-card { background-image: none; }
+  dialog::backdrop {
+    background: rgba(0, 0, 0, 0.6);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  :root {
+    --glass: var(--bg2);
+    --glass-strong: var(--bg2);
+    --glass-border: var(--line);
+    --glass-hi: inset 0 0 0 0 transparent;
+    --glass-sheen: transparent;
+    --glass-shadow: none;
+    --blur: none;
+    --blur-lg: none;
+    --ambient: none;
+  }
+  .credits-big, .stat, .account-card { background-image: none; }
+  dialog::backdrop {
+    background: rgba(0, 0, 0, 0.6);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}

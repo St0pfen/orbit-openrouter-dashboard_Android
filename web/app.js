@@ -333,8 +333,10 @@ async function renderCredits(body) {
     const byok = k.include_byok_in_limit === true ? 'yes' : k.include_byok_in_limit === false ? 'no' : '—';
     const card = div('account-card');
     card.append(
-      div('kv-line', 'key: ' + dash(k.label) + ' · type: ' + keyType + ' · tier: ' + tier),
-      div('kv-line', 'limit reset: ' + dash(k.limit_reset) + ' · expires: ' + dash(k.expires_at) + ' · BYOK in limit: ' + byok)
+      div('kv-line', 'key: ' + dash(k.label)),
+      div('kv-line', 'type: ' + keyType + ' · tier: ' + tier),
+      div('kv-line', 'limit reset: ' + dash(k.limit_reset) + ' · expires: ' + dash(k.expires_at)),
+      div('kv-line', 'BYOK in limit: ' + byok)
     );
     body.append(card);
   } catch (e) {
