@@ -438,3 +438,19 @@ Rules taken from it and applied to our UI:
 - One local commit on main, no push, no Android build, no adb.
 
 Out of scope: glass on the model list rows, animations, blurred images, themes.
+
+## 11. App name: Orbit - OpenRouter Dashboard (v1.6, 2026-12-29)
+
+Store-search constraint: the Play/Apple search for "openrouter" must find the app,
+so the display name carries the keyword (28 chars, fits the 30-char title limit).
+
+- Android label + activity title (`src-tauri/gen/android/app/src/main/res/values/strings.xml`):
+  `Orbit - OpenRouter Dashboard`.
+- `src-tauri/tauri.conf.json`: `productName` = `Orbit` (keeps desktop/binary names
+  short), window `title` = `Orbit - OpenRouter Dashboard`.
+- `web/index.html` `<title>` = `Orbit - OpenRouter Dashboard`; `web/uitest.html`
+  title mentions Orbit.
+- OpenRouter attribution header `X-OpenRouter-Title` = `Orbit`.
+- Package identifier `de.st0pfen.openroutermobile` and repo name stay unchanged;
+  the README notes the display name.
+- No test changes needed (no logic touched); rebuild the APK afterwards (parent).
