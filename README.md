@@ -1,31 +1,114 @@
-# openrouter-mobile
+<p align="center">
+  <img src="src-tauri/icons/128x128@2x.png" width="128" alt="Orbit icon"><br>
+  <h1 align="center">Orbit – OpenRouter Dashboard</h1>
+  <p align="center"><em>Chat with any OpenRouter model — and see exactly what it costs.</em></p>
+</p>
 
-Display name: **Orbit - OpenRouter Dashboard** (package `de.st0pfen.openroutermobile`).
+---
 
-Lean, mobile-first OpenRouter chat client. One UI (`web/`), two runtimes:
+**Orbit** is a lean, mobile-first OpenRouter client for Android (Tauri v2 + Rust)
+with a cost dashboard built in: pick a model, chat (markdown, code copy, image
+attachments), and at any moment check **credits**, **activity per day/model** and
+a **local chat log** with tokens and dollars per message.
+
+There is no backend of your own, no telemetry, no login — your API key stays on
+the device, and every request goes straight to `openrouter.ai`.
+
+## Screenshots
+
+| Chat | Model picker | Activity |
+|---|---|---|
+| <img src="docs/screenshots/orbit_chat.png" width="230"> | <img src="docs/screenshots/orbit_models.png" width="230"> | <img src="docs/screenshots/orbit_activity.png" width="230"> |
+
+| Top models | Credits & key | Logs |
+|---|---|---|
+| <img src="docs/screenshots/orbit_activity_models.png" width="230"> | <img src="docs/screenshots/orbit_credits.png" width="230"> | <img src="docs/screenshots/orbit_logs.png" width="230"> |
+
+## Features
+
+**Chat**
+
+- Any model of the live OpenRouter catalogue (~450), with search, **Free**,
+  **Vision**, **★ Favorites** filters and price/name sorting
+- Streaming answers, Markdown rendering, **Copy** button on code blocks
+- Attach images from the gallery for vision models
+- Each answer shows its exact model, token count and cost
+- Daily spend in the header (`$2.71 today`), updated after every answer
+
+**Dashboard**
+
+- **Credits** — remaining balance, used/total with progress bar, today / week /
+  month, key limit, and an account card (key type, tier, limit reset, expiry,
+  BYOK-in-limit)
+- **Activity** — 7/14/30 days from the OpenRouter activity API: stat grid (cost,
+  requests, tokens, prompt, completion, avg/req), daily spend bars, per-day
+  model breakdown, top models ranking, model filter and refresh
+- **Logs** — every chat you sent, stored locally with model, tokens and cost;
+  search, delete single entries, clear all
+
+**Design**
+
+- Glassmorphism pass following NN/g's best practices: translucent header/footer/
+  sheets/cards over a quiet ambient gradient, plenty of blur and mostly-opaque
+  fills, 1-px strokes and inset highlights — with solid-colour fallbacks for
+  `prefers-reduced-transparency`, `prefers-contrast: more` and WebViews without
+  `backdrop-filter`
+- Light and dark theme (follows the system), custom Orbit launcher icon
+
+## Install
+
+Grab the latest APK from the **[Releases](../../releases)** page
+(`orbit-<version>-arm64-debugsigned.apk`, arm64-v8a, Android 7.0+).
+
+```sh
+adb install -r orbit-0.1.0-arm64-debugsigned.apk
+```
+
+> The APK is signed with a debug key — fine for sideloading and testing, not for
+> the Play Store. No Play listing exists yet.
+
+On first start Orbit asks for two keys:
+
+| Key | Where | Needed for |
+|---|---|---|
+| **API key** (`sk-or-v1-…`) | <https://openrouter.ai/keys> | Chat, credits, header spend |
+| **Management key** | <https://openrouter.ai/settings/management-keys> | Activity view only |
+
+Both are stored only on the phone, in the app-private config directory
+(`…/de.st0pfen.openroutermobile/`, mode 0600). They never leave the device except
+as the `Authorization` header towards `openrouter.ai`. You can change either key
+later via **Change API key** in the menu.
+
+## How it works
+
+One UI (`web/`), two runtimes:
 
 | Runtime | Purpose | Build |
 |---|---|---|
-| `or-mobile` (Axum) | Desktop / LAN preview at `http://<host>:8791` | `cargo run --release` |
-| Android app (Tauri v2) | On-device APK/AAB, key stored on the phone | `cargo tauri android build --apk --debug` |
+| **Android app** (Tauri v2) | On-device APK/AAB; all HTTP in Rust (`src-tauri/src/tauri_app.rs`), web UI talks over Tauri IPC | `cargo tauri android build --apk` |
+| **`or-mobile`** (Axum) | Desktop/LAN preview at `http://<host>:8791`; the server proxies the API so the key never reaches the browser | `cargo run --release` |
 
-## Preview server
+OpenRouter responses are trimmed to the fields the UI needs (`src/openrouter.rs`,
+shared by both runtimes: `/api/v1/models`, `/key`, `/credits`, `/activity`,
+generation stats). Activity and logs are filtered client-side from the cached
+window, so filtering costs no requests.
+
+### Preview server
 
 ```sh
-set -a; . ~/.hermes/.env; set +a   # provides OPENROUTER_API_KEY
+export OPENROUTER_API_KEY=sk-or-v1-…      # required
 APP_TOKEN=$(openssl rand -hex 16) cargo run --release
 ```
 
-Open `http://localhost:8791`, enter the printed access token. The API key never
-reaches the browser; the server proxies `/api/models`, `/api/key`, `/api/chat`
-(SSE passthrough). Env: `OPENROUTER_API_KEY` (required), `OPENROUTER_BASE_URL`,
-`APP_TOKEN` (else generated in `~/.config/openrouter-mobile/token`), `PORT`.
+Open `http://localhost:8791` and enter the printed access token. Environment:
+`OPENROUTER_API_KEY`, `OPENROUTER_BASE_URL`, `APP_TOKEN` (otherwise generated in
+`~/.config/openrouter-mobile/token`), `PORT`.
 
-## Android app
+### Build the Android app
 
-Needs JDK 21, Android SDK (`~/Android/Sdk`), NDK `29.0.13846066`, Rust targets
-`aarch64-linux-android`, `x86_64-linux-android`, `armv7-linux-androideabi`,
-`i686-linux-android`, and `cargo install tauri-cli --version '^2'`.
+Needs JDK 21, Android SDK, NDK `29.0.13846066`, the four Rust Android targets
+(`aarch64-linux-android`, `x86_64-linux-android`, `armv7-linux-androideabi`,
+`i686-linux-android`) and `cargo install tauri-cli --version '^2'`.
 
 ```sh
 export JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64
@@ -33,25 +116,39 @@ export ANDROID_HOME=$HOME/Android/Sdk
 export NDK_HOME=$ANDROID_HOME/ndk/29.0.13846066
 export PATH=$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH
 
-cargo tauri android build --apk --debug     # -> src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk
-cargo tauri android build --aab             # Play bundle, needs a release keystore (not in repo)
+cargo tauri android build --apk --target aarch64   # unsigned universal release APK
+# then zipalign + apksigner with your keystore
+cargo tauri android build --aab                    # Play bundle (needs a release keystore)
 ```
 
-The app asks for the OpenRouter API key on first start and stores it in the
-app-private config dir (`.../de.st0pfen.openroutermobile/key`, mode 0600).
-All HTTP happens in Rust (`src-tauri/src/tauri_app.rs`); the web UI switches
-between Tauri IPC (`invoke` + `Channel`) and the preview server's `fetch` API.
+Regenerate the icon set from `src-tauri/icons/source.png` (1600×1600; motif kept
+inside the central 55 % so the Android adaptive mask never clips the ring):
+
+```sh
+cargo tauri icon src-tauri/icons/source.png
+```
 
 ## Tests
 
 ```sh
-cargo test                                                    # server crate + router tests
-cargo test --manifest-path src-tauri/Cargo.toml --no-default-features   # app logic without tauri/glib
+node --test tests/lib.test.mjs                                         # UI logic (filters, activity aggregation, logs)
+cargo test                                                             # server crate + OpenRouter router tests
+cargo test --manifest-path src-tauri/Cargo.toml --no-default-features  # app logic without tauri/glib
 ```
 
 ## Layout
 
-- `src/` — Axum server, OpenRouter client (`openrouter.rs`: trim/parse helpers shared with the app)
-- `src-tauri/` — Tauri app crate, commands, key store, ICON set, generated Android project
-- `web/` — index.html, style.css, app.js (both runtimes)
-- `docs/PLAN.md` — scope, architecture, fixed decisions
+```
+web/          index.html, style.css, app.js, lib.js (pure logic), uitest.html
+src/          Axum preview server, OpenRouter client (openrouter.rs: trim/parse helpers)
+src-tauri/    Tauri app crate, commands, key store, icon set, generated Android project
+tests/        lib.test.mjs (web logic), api.rs (server), src-tauri/tests
+docs/         PLAN.md (scope & decisions per version), screenshots/
+dist/         signed APK built from the current main
+```
+
+## Status
+
+Early but usable. Version 0.1.0 covers chat, models, credits, activity, logs and
+the redesign (see `docs/PLAN.md` §1–§12). Not done yet: multi-chat history,
+model favourites sync, Play Store release with a proper release keystore.
