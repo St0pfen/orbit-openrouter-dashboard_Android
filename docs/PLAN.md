@@ -209,3 +209,84 @@ Admiral wants the app to show **Activity, Logs and Credits**. Live-probed on
   and 200 trimmed with it, `/api/generation?id=` 200.
 - frontend (browser shim): Credits view numbers, Activity hint + rows, Logs row
   after a stream, detail view.
+
+## 7. UX package v1.2: markdown, image attachments, model favorites (2026-12-29)
+
+### 7.1 Shared frontend helpers: new file `web/lib.js`
+Served by the preview server at `/lib.js` (`const LIB = include_str!("../web/lib.js")`
++ route, same as `app.js`), loaded in `index.html` before `app.js`. Plain script,
+no modules; attaches to `globalThis` and also `module.exports` when available so
+Node can test it (CommonJS pattern, `.js` file).
+
+- `MDLib.parse(text)` → array of blocks (pure, no DOM):
+  `{type:'code', lang, text}` (fenced ```lang … ```),
+  `{type:'heading', level, text}` (`#`..`######`),
+  `{type:'ul', items:[text]}` / `{type:'ol', start, items:[text]}`,
+  `{type:'p', text}` (blank-line separated paragraphs).
+- `MDLib.appendInline(parent, text)` → builds DOM nodes (textContent only!):
+  `` `code` ``, `**bold**`, `*italic*` (also `_italic_`), `[label](url)` only for
+  `http://`/`https://` URLs — any other scheme stays plain text.
+- `MDLib.render(el, text)` → clears `el`, renders blocks: `pre > code` with a
+  `button.copy-btn` ("Copy" → `navigator.clipboard.writeText`, fallback to a
+  temporary textarea + `document.execCommand('copy')`; label flips to "Copied"
+  for 1.2 s); headings, lists, paragraphs. No tables, no raw HTML, no syntax
+  highlighting (ponytail).
+- `ModelLib.contentText(content)` → plain text of a message content
+  (string as-is; array → join the `text` parts with `\n`).
+- `ModelLib.userContent(text, imageUrls)` → `text` when no images, else
+  `[{type:'text', text}, {type:'image_url', image_url:{url}}…]` (omit the text
+  part when `text` is empty).
+- `ModelLib.filterModels(list, {q, favs, filter, sort})` → filtered array;
+  `filter` ∈ `all` | `fav` | `free` | `vision` (free = prompt and completion
+  both 0; vision = `input_modalities` includes `"image"`); `q` matches
+  name+id (case-insensitive); `sort` ∈ `name` (default, name/id) | `price`
+  (prompt price ascending, free first, ties by name).
+
+### 7.2 Markdown in chat (`web/app.js`)
+- Assistant bubbles render their content through `MDLib.render` once the
+  stream is finished; while streaming they keep plain `textContent` (render
+  per delta would be O(n²) on a phone).
+- Streaming state: a field on the message object (`m.streaming = true` while
+  the stream runs, cleared in `finally`), `paint()` checks it.
+- User bubbles keep plain text (+ image thumbnails, see 7.3).
+
+### 7.3 Image attachments
+- Footer: attach button `#attachBtn` ("＋"), hidden `input#fileInput`
+  `type=file accept="image/*" multiple`. On change: for each file (max 4 per
+  message) read via FileReader → canvas downscale so the long edge is ≤ 1568 px
+  → JPEG data URL (quality 0.8). Pending previews (`#pending` row above the
+  input) with a remove ✕ per image; cleared on send/cancel/new chat.
+- `send()` builds the user message content via `ModelLib.userContent(text,
+  imageUrls)`; allow sending with images and empty text.
+- User bubble rendering shows thumbnails (`img.msg-img`) then the text.
+- Payload mapping passes `m.content` through unchanged (array content is
+  valid OpenRouter/OpenAI message format; backend needs no change — both
+  `api.rs::chat` and `tauri_app.rs::chat` take `messages: Vec<Value>`).
+- Logs prompt: `ModelLib.contentText(content)`; chat title likewise.
+- Conversation list title: first user message's `contentText`, 60 chars.
+
+### 7.4 Model sheet toolbar
+- Sheet mode `models` gets a toolbar above the rows: filter chips
+  `All · ★ Favs · Free · Vision` (`#sheetBody .model-filters`) and a sort
+  toggle `Name / Price`; star button (`★`/`☆`, `aria-label="Favourite"`) on
+  each row toggles the id in `localStorage['orm.favs']` (JSON array) without
+  selecting the model.
+- `fillSheet()` for models uses `ModelLib.filterModels(...)`.
+
+### 7.5 Static UI test page
+`web/uitest.html` (route `/uitest.html` in the preview server): a plain page
+with a textarea for markdown (live render via `MDLib.render`), sample image
+bubbles and a fake model list using `ModelLib.filterModels` with filter/sort
+controls. Uses `/lib.js` and `/style.css`. Lets the parent check the UI in a
+browser without a phone or API key.
+
+### 7.6 Tests (red first)
+- `node --test tests/lib.test.mjs`: MDLib.parse (code fence with lang,
+  heading levels, ul/ol, paragraphs, inline handled by DOM builder in uitest),
+  ModelLib.contentText, userContent, filterModels (q, fav, free, vision,
+  sort name/price).
+- Existing suites stay green: `cargo test`, `cargo test --manifest-path
+  src-tauri/Cargo.toml --no-default-features`, `node --test tests/lib.test.mjs`.
+- One local commit on main, no push; no Android build, no adb.
+- Explicitly out of scope: markdown tables, syntax highlighting, image
+  lightbox, model-list cache, dragging.
