@@ -339,3 +339,55 @@ browser without a phone or API key.
   src-tauri/Cargo.toml --no-default-features`).
 - No server/Rust changes. One local commit on main, no push, no Android build, no adb.
 - Out of scope: export, per-model charts, log editing, server-side log list.
+
+## 9. Dashboard-style Activity + account card (v1.4, 2026-12-29)
+
+Inspiration (not a copy): a monitoring app's Overview/Activity screens with a
+summary metric grid, daily spend bars, top-model ranking and an account card.
+We adopt the *ideas* in our own layout.
+
+### 9.1 `ActivityLib.aggregate` v2 (`web/lib.js`)
+
+- `total` gains `prompt_tokens`, `completion_tokens`, `avg` (`usage / requests`,
+  0 when requests == 0).
+- New `byModel`: `[{model, requests, tokens, usage}]` over the filtered window,
+  sorted by `usage` desc then model name; `model` values missing → `(unknown)`.
+- `days` rows gain `prompt_tokens` / `completion_tokens` too (same sums).
+- Pure function, same `{days, model}` options; tests in `tests/lib.test.mjs`.
+
+### 9.2 Activity view (`web/app.js` + `style.css`)
+
+- Toolbar unchanged (7d/14d/30d, Refresh, model filter). Add a small
+  `Updated HH:MM` line (local time of the last successful fetch; `activityFetchedAt`).
+- Stat grid (`div.stat-grid` with 6 `div.stat` cards): **Cost**, **Requests**,
+  **Tokens**, **Prompt**, **Completion**, **Avg / req** from `agg.total`
+  (compact numbers for tokens: 28.6M / 447.8k / 123, see `compactNum`).
+- Section `Daily spend (UTC)`: one row per day with a horizontal bar
+  (`div.bar > div.bar-fill`, width = day.usage / max(day usage) * 100%) plus the
+  existing `date · N req · N tok · $x` text; per-day model sub-rows stay.
+- Section `Top models`: up to 8 entries from `agg.byModel` with bar
+  (width = usage / max * 100%), text `model · $x · N req · N tok`.
+- Empty result keeps `No activity in this range.`
+- No server changes for this part.
+
+### 9.3 Account card in the Credits sheet (Rust + JS)
+
+- `trim_key` (`src/openrouter.rs`, used by both runtimes) additionally returns:
+  `label`, `is_management_key`, `is_provisioning_key`, `limit_reset`,
+  `expires_at`, `is_free_tier`, `include_byok_in_limit`, `byok_usage`.
+  Update the unit test in `src/openrouter.rs` (`trims_key_to_usage_and_limits`)
+  to cover the new fields (existing ones unchanged).
+- Credits sheet gets a horizontal bar for remaining/total and a short account
+  card below: `key: <label or —> · type: inference|management|provisioning ·
+  tier: free|paid` and `limit reset: X · expires: Y · BYOK in limit: yes|no`
+  (missing values shown as `—`; `tier` from `is_free_tier`).
+
+### 9.4 Tests (red first) & scope
+
+- `node --test tests/lib.test.mjs`: new `aggregate` v2 assertions (prompt /
+  completion totals, avg, byModel sorting and sum, `(unknown)` model).
+- `cargo test`, `cargo test --manifest-path src-tauri/Cargo.toml --no-default-features`
+  stay green; `trim_key` test extended.
+- One local commit on main, no push, no Android build, no adb.
+- Out of scope: new tabs/navigation, ads, purchase/restore, Settings screen,
+  charts library, per-day UTC bucketing of local logs.
