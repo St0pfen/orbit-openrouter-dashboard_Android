@@ -154,3 +154,58 @@ later. Consequences:
 - api: `/api/*` 401 without token, 200 with token; `/api/models` serves trimmed
   list from mock upstream; `/api/chat` streams mock upstream bytes unchanged;
   static routes served without token.
+
+## 6. Observability: Credits / Activity / Logs (v1.1, 2026-12-29)
+
+Admiral wants the app to show **Activity, Logs and Credits**. Live-probed on
+2026-12-29 with the inference key (`/key` works, `/credits` works):
+
+| Call | Result |
+|---|---|
+| `GET /credits` | 200 `{"data":{"total_credits":70,"total_usage":48.42}}` → remaining = credits − usage. Inference key OK. |
+| `GET /activity` | **403** `Only management keys can fetch activity for an account` → needs a separate **management key** (Settings → Management Keys). Rows for the last 30 completed UTC days: `{date, model, provider_name, requests, prompt_tokens, completion_tokens, reasoning_tokens, cached_tokens, usage, endpoint_id, byok_usage_inference, model_permaslug}`; optional `?date=YYYY-MM-DD`. |
+| `GET /generation?id=gen-…` | 200 detail `{id, model, provider_name, created_at, latency, generation_time, finish_reason, tokens_prompt, tokens_completion, tokens_reasoning, usage, streamed, cancelled, is_byok, request_id, …}`. Inference key OK. |
+| `GET /generation/content?id=…` | 200 `{data:{input:{messages}, output:{reasoning, completion}, error}}` (input/output logging is on for this account). |
+| generation **list** | does not exist via API → "Logs" is an **app-local** log of the app's own generations, keyed by the `id` (`gen-…`) of the SSE chunks. |
+
+### Backend
+- `src/openrouter.rs`: `trim_credits` → `{total_credits, total_usage, grant_credits?, grant_usage?}`;
+  `trim_activity` → rows `{date, model, provider_name, requests, prompt_tokens,
+  completion_tokens, reasoning_tokens, cached_tokens, usage}`; `trim_generation` →
+  `{id, model, provider_name, created_at, latency, generation_time, finish_reason,
+  tokens_prompt, tokens_completion, tokens_reasoning, usage, streamed, cancelled, is_byok}`;
+  `trim_key` += `usage_weekly`; `SseEvent::Delta` carries `id: String` (chunk `id`,
+  empty when absent).
+- `src-tauri/src/stream_logic.rs`: `StreamEvent::Delta { content, reasoning, id }`.
+- `src-tauri/src/tauri_app.rs`: commands `credits`, `activity`, `generation(id)`,
+  `has_mgmt_key`, `save_mgmt_key(key)`. Management key in `<app_config_dir>/mgmt_key`
+  (0600, same store as `key`). `activity` without a saved management key →
+  `Err("no management key")`; a 403 from upstream → the upstream message.
+- Preview server `/api/credits`, `/api/activity` (management key from
+  `OPENROUTER_MANAGEMENT_KEY`, else 400 `{"error":"no management key"}`),
+  `/api/generation?id=` — same token middleware, same trim helpers.
+
+### UI (`web/app.js` + `style.css`)
+- `☰` sheet top rows: **Credits**, **Activity**, **Logs** (sheetMode
+  `credits` | `activity` | `logs`), above `+ New chat`.
+- **Credits**: remaining big (`total_credits − total_usage`), used / total,
+  `today · week · month` from `key_info`, key limit line.
+- **Activity**: no management key → hint + password field + Save button; else
+  30-day summary (requests, tokens, cost) + rows grouped by date
+  (`date · model · N req · N tok · $x`).
+- **Logs**: local `orm.logs` (localStorage, cap 200) entry per successful stream:
+  `{id, ts, model, prompt, reply, reasoning, tokens, cost, ms}`; row
+  `DD.MM HH:MM · model · N tok · $cost`; tap → detail view (prompt, reply,
+  reasoning, tokens/cost, and server metadata via `generation(id)` when available).
+  Capture happens at the end of a successful (not cancelled) stream:
+  id from the stream events (`ev.id`), prompt = last user text, usage.total_tokens /
+  usage.cost, ms = wall clock.
+- Transport switch: `TAURI` → `invoke`; preview → `fetch('/api/…')` (same shapes).
+
+### Tests (red first)
+- rust: `trim_credits`, `trim_activity`, `trim_generation`, `parse_event` keeps the
+  chunk id, `map_event` passes it on.
+- api: `/api/credits` 200 trimmed, `/api/activity` 400 without the management key
+  and 200 trimmed with it, `/api/generation?id=` 200.
+- frontend (browser shim): Credits view numbers, Activity hint + rows, Logs row
+  after a stream, detail view.
