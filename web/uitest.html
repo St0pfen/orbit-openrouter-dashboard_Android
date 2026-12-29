@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OpenRouter Mobile — UI test</title>
+<link rel="stylesheet" href="/style.css">
+<style>
+  body { padding: 12px; gap: 16px; overflow-y: auto; }
+  section { display: flex; flex-direction: column; gap: 8px; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); margin: 0; }
+  #mdInput { width: 100%; min-height: 120px; }
+  #mdPreview { padding: 10px 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--bg2); }
+  #bubbles { display: flex; flex-direction: column; gap: 10px; }
+  #uitestModels { border: 1px solid var(--line); border-radius: 12px; background: var(--bg2); padding: 6px; }
+</style>
+</head>
+<body>
+<section>
+  <h2>Markdown</h2>
+  <textarea id="mdInput" rows="8"></textarea>
+  <div id="mdPreview"></div>
+</section>
+<section>
+  <h2>Sample bubbles</h2>
+  <div id="bubbles"></div>
+</section>
+<section>
+  <h2>Fake model list</h2>
+  <input id="modelSearch" type="search" placeholder="Search models…" autocomplete="off">
+  <div id="modelControls" class="model-filters"></div>
+  <div id="uitestModels"></div>
+</section>
+<script src="/lib.js"></script>
+<script>
+var SAMPLE = [
+  '# Heading one',
+  '## Heading two',
+  '',
+  'A paragraph with `inline code`, **bold**, *italic*, _underlined italic_ and a [link](https://openrouter.ai).',
+  'An unsafe [link](javascript:alert(1)) stays plain text.',
+  '',
+  '- first item',
+  '- second item with `code`',
+  '',
+  '1. one',
+  '2. two',
+  '',
+  '```js',
+  'const answer = 42;',
+  'console.log(answer);',
+  '```',
+  '',
+  'Closing paragraph.',
+].join('\n');
+
+var mdInput = document.getElementById('mdInput');
+var mdPreview = document.getElementById('mdPreview');
+mdInput.value = SAMPLE;
+function renderMd() { MDLib.render(mdPreview, mdInput.value); }
+mdInput.addEventListener('input', renderMd);
+renderMd();
+
+// Sample image bubbles.
+var IMG = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='100'%3E%3Crect width='100%25' height='100%25' fill='%2360a5fa'/%3E%3C/svg%3E";
+var bubbles = document.getElementById('bubbles');
+
+var user = document.createElement('div');
+user.className = 'msg user';
+var thumb = document.createElement('img');
+thumb.className = 'msg-img';
+thumb.src = IMG;
+thumb.alt = 'Attached image';
+user.append(thumb);
+var userText = document.createElement('div');
+userText.className = 'msg-text';
+userText.textContent = 'What is in this image?';
+user.append(userText);
+bubbles.append(user);
+
+var assistant = document.createElement('div');
+assistant.className = 'msg assistant';
+var content = document.createElement('div');
+content.className = 'content';
+MDLib.render(content, 'It shows a **blue** rectangle.\n\n```text\n## sample\n```');
+assistant.append(content);
+var meta = document.createElement('div');
+meta.className = 'meta';
+meta.textContent = 'demo/model · 12 tok · $0.0001';
+assistant.append(meta);
+bubbles.append(assistant);
+
+// Fake model list with filter/sort controls.
+var MODELS = [
+  { id: 'acme/alpha', name: 'Alpha', context_length: 128000, prompt: 0, completion: 0, input_modalities: ['text', 'image'] },
+  { id: 'acme/beta', name: 'Beta', context_length: 64000, prompt: 0.000002, completion: 0.000004, input_modalities: ['text'] },
+  { id: 'acme/gamma', name: 'Gamma', context_length: 32000, prompt: 0.000001, completion: 0.000001, input_modalities: ['text', 'image'] },
+  { id: 'acme/delta', name: 'Delta', context_length: 8000, prompt: 0, completion: 0, input_modalities: ['text'] },
+];
+var mstate = { q: '', filter: 'all', sort: 'name', favs: ['acme/beta'] };
+var controls = document.getElementById('modelControls');
+var listEl = document.getElementById('uitestModels');
+var search = document.getElementById('modelSearch');
+
+function renderControls() {
+  controls.textContent = '';
+  [['All', 'all'], ['★ Favs', 'fav'], ['Free', 'free'], ['Vision', 'vision']].forEach(function (pair) {
+    var b = document.createElement('button');
+    b.className = 'chip' + (mstate.filter === pair[1] ? ' active' : '');
+    b.textContent = pair[0];
+    b.onclick = function () { mstate.filter = pair[1]; renderModels(); };
+    controls.append(b);
+  });
+  var sb = document.createElement('button');
+  sb.className = 'chip sort-toggle';
+  sb.textContent = 'Sort: ' + (mstate.sort === 'price' ? 'Price' : 'Name');
+  sb.onclick = function () { mstate.sort = mstate.sort === 'name' ? 'price' : 'name'; renderModels(); };
+  controls.append(sb);
+}
+
+function renderModels() {
+  renderControls();
+  listEl.textContent = '';
+  var rows = ModelLib.filterModels(MODELS, { q: mstate.q, favs: mstate.favs, filter: mstate.filter, sort: mstate.sort });
+  if (!rows.length) {
+    var note = document.createElement('div');
+    note.className = 'sheet-note';
+    note.textContent = 'No models.';
+    listEl.append(note);
+  }
+  rows.forEach(function (m) {
+    var row = document.createElement('div');
+    row.className = 'row';
+    var top = document.createElement('div');
+    top.className = 'row-top';
+    var name = document.createElement('span');
+    name.className = 'name';
+    name.textContent = m.name || m.id;
+    var ctx = document.createElement('span');
+    ctx.className = 'ctx';
+    ctx.textContent = String(Math.round(m.context_length / 1000)) + 'k';
+    var star = document.createElement('button');
+    var fav = mstate.favs.indexOf(m.id) >= 0;
+    star.className = 'star' + (fav ? ' on' : '');
+    star.textContent = fav ? '★' : '☆';
+    star.setAttribute('aria-label', 'Favourite');
+    star.onclick = function (e) {
+      e.stopPropagation();
+      var i = mstate.favs.indexOf(m.id);
+      if (i >= 0) mstate.favs.splice(i, 1); else mstate.favs.push(m.id);
+      renderModels();
+    };
+    top.append(name, ctx, star);
+    var sub = document.createElement('div');
+    sub.className = 'row-sub';
+    sub.textContent = m.id + ' · ' + (m.prompt === 0 && m.completion === 0 ? 'free' : '$' + (m.prompt * 1e6).toFixed(2) + ' in / $' + (m.completion * 1e6).toFixed(2) + ' out');
+    row.append(top, sub);
+    listEl.append(row);
+  });
+}
+search.addEventListener('input', function () { mstate.q = search.value; renderModels(); });
+renderModels();
+</script>
+</body>
+</html>

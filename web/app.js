@@ -1,9 +1,13 @@
 const $ = (s) => document.querySelector(s);
-const TOKEN_KEY = 'orm.token', CONV_KEY = 'orm.convs', CUR_KEY = 'orm.cur', MODEL_KEY = 'orm.model', LOG_KEY = 'orm.logs';
+const TOKEN_KEY = 'orm.token', CONV_KEY = 'orm.convs', CUR_KEY = 'orm.cur', MODEL_KEY = 'orm.model', LOG_KEY = 'orm.logs', FAVS_KEY = 'orm.favs';
 let token = localStorage.getItem(TOKEN_KEY) || '', models = [];
 let convs = JSON.parse(localStorage.getItem(CONV_KEY) || '[]');
 let logs = JSON.parse(localStorage.getItem(LOG_KEY) || '[]');
 if (!Array.isArray(logs)) logs = [];
+let favs = JSON.parse(localStorage.getItem(FAVS_KEY) || '[]');
+if (!Array.isArray(favs)) favs = [];
+let pendingImages = [];
+let modelFilter = 'all', modelSort = 'name';
 let curId = localStorage.getItem(CUR_KEY), model = localStorage.getItem(MODEL_KEY) || '';
 let abort = null, streaming = false, afterToken = null, sheetMode = '';
 let streamSeq = 0, activeStream = 0, cancelStream = null, activeLog = null;
@@ -23,6 +27,12 @@ function cur() {
 }
 
 // ---- rendering ----
+function imageUrlsOf(content) {
+  if (!Array.isArray(content)) return [];
+  return content
+    .filter((p) => p && p.type === 'image_url' && p.image_url && p.image_url.url)
+    .map((p) => p.image_url.url);
+}
 function bubbleEl(m) {
   const d = document.createElement('div');
   d.className = 'msg ' + m.role;
@@ -32,17 +42,29 @@ function bubbleEl(m) {
     det.innerHTML = '<summary>Reasoning</summary><div class="reason-text"></div>';
     const body = div('content'), meta = div('meta');
     d.append(det, body, meta);
+    paint(d, m);
+  } else if (m.role === 'user') {
+    for (const url of imageUrlsOf(m.content)) {
+      const img = document.createElement('img');
+      img.className = 'msg-img';
+      img.src = url;
+      img.alt = 'Attached image';
+      d.append(img);
+    }
+    const text = ModelLib.contentText(m.content);
+    if (text) d.append(div('msg-text', text));
   } else {
-    d.textContent = m.content;
+    d.textContent = ModelLib.contentText(m.content);
   }
-  paint(d, m);
   return d;
 }
 function paint(d, m) {
-  if (m.role !== 'assistant') { d.textContent = m.content; return; }
+  if (m.role !== 'assistant') return;
   d.querySelector('.reason').hidden = !m.reasoning;
   d.querySelector('.reason-text').textContent = m.reasoning || '';
-  d.querySelector('.content').textContent = m.content;
+  const body = d.querySelector('.content');
+  if (m.streaming) body.textContent = m.content;
+  else MDLib.render(body, m.content);
   const u = m.usage || {};
   const parts = [m.model];
   if (u.total_tokens != null) parts.push(u.total_tokens + ' tok');
@@ -136,6 +158,7 @@ $('#tokenForm').addEventListener('submit', async (e) => {
 // ---- model + conversation sheets ----
 function ctxLabel(n) { return n ? (n >= 1000 ? Math.round(n / 1000) + 'k' : String(n)) : ''; }
 function priceLabel(m) {
+  if (Number(m.prompt) < 0 || Number(m.completion) < 0) return 'variable pricing';
   if (!m.prompt && !m.completion) return 'free';
   const p = '$' + (m.prompt * 1e6).toFixed(2), c = '$' + (m.completion * 1e6).toFixed(2);
   return p + ' in / ' + c + ' out per 1M';
@@ -145,6 +168,11 @@ function div(cls, text) {
   d.className = cls;
   if (text != null) d.textContent = text;
   return d;
+}
+function toggleFav(id) {
+  const i = favs.indexOf(id);
+  if (i >= 0) favs.splice(i, 1); else favs.push(id);
+  localStorage.setItem(FAVS_KEY, JSON.stringify(favs));
 }
 function openSheet(title, mode) {
   sheetMode = mode;
@@ -159,10 +187,23 @@ function fillSheet() {
   const body = $('#sheetBody');
   body.innerHTML = '';
   if (sheetMode === 'models') {
-    const q = $('#search').value.toLowerCase();
-    for (const m of models) {
-      if (q && !((m.name || '') + ' ' + m.id).toLowerCase().includes(q)) continue;
-      const b = document.createElement('button');
+    const toolbar = div('model-filters');
+    for (const [label, id] of [['All', 'all'], ['★ Favs', 'fav'], ['Free', 'free'], ['Vision', 'vision']]) {
+      const chip = document.createElement('button');
+      chip.className = 'chip' + (modelFilter === id ? ' active' : '');
+      chip.textContent = label;
+      chip.onclick = () => { modelFilter = id; fillSheet(); };
+      toolbar.append(chip);
+    }
+    const sortBtn = document.createElement('button');
+    sortBtn.className = 'chip sort-toggle';
+    sortBtn.textContent = 'Sort: ' + (modelSort === 'price' ? 'Price' : 'Name');
+    sortBtn.onclick = () => { modelSort = modelSort === 'name' ? 'price' : 'name'; fillSheet(); };
+    toolbar.append(sortBtn);
+    body.append(toolbar);
+    const list = ModelLib.filterModels(models, { q: $('#search').value, favs, filter: modelFilter, sort: modelSort });
+    for (const m of list) {
+      const b = document.createElement('div');
       b.className = 'row' + (m.id === model ? ' selected' : '');
       const top = document.createElement('div');
       top.className = 'row-top';
@@ -172,7 +213,13 @@ function fillSheet() {
       const ctx = document.createElement('span');
       ctx.className = 'ctx';
       ctx.textContent = ctxLabel(m.context_length);
-      top.append(name, ctx);
+      const star = document.createElement('button');
+      const isFav = favs.includes(m.id);
+      star.className = 'star' + (isFav ? ' on' : '');
+      star.textContent = isFav ? '★' : '☆';
+      star.setAttribute('aria-label', 'Favourite');
+      star.onclick = (e) => { e.stopPropagation(); toggleFav(m.id); fillSheet(); };
+      top.append(name, ctx, star);
       const badges = document.createElement('div');
       badges.className = 'badges';
       for (const md of m.input_modalities || []) {
@@ -215,7 +262,7 @@ function fillSheet() {
       const b = document.createElement('button');
       b.className = 'row' + (c.id === curId ? ' selected' : '');
       const first = c.messages.find((m) => m.role === 'user');
-      const title = ((first && first.content) || '').slice(0, 60) || 'Empty chat';
+      const title = ModelLib.contentText(first ? first.content : '').slice(0, 60) || 'Empty chat';
       b.append(div('name', title), div('row-sub', c.messages.length + ' messages'));
       b.onclick = () => { curId = c.id; save(); render(); sheet.close(); };
       body.append(b);
@@ -466,6 +513,8 @@ function newChat() {
   const c = { id: Date.now().toString(36), messages: [] };
   convs.unshift(c);
   curId = c.id;
+  pendingImages = [];
+  renderPending();
   save();
   render();
   sheet.close();
@@ -475,6 +524,66 @@ sheet.addEventListener('click', (e) => { if (e.target === sheet) sheet.close(); 
 $('#search').addEventListener('input', fillSheet);
 $('#modelBtn').onclick = () => openSheet('Models', 'models');
 $('#chatsBtn').onclick = () => openSheet('Chats', 'chats');
+
+// ---- image attachments ----
+function renderPending() {
+  const el = $('#pending');
+  el.textContent = '';
+  el.hidden = pendingImages.length === 0;
+  pendingImages.forEach((url, i) => {
+    const wrap = div('thumb');
+    const img = document.createElement('img');
+    img.className = 'pending-img';
+    img.src = url;
+    img.alt = 'Attached image';
+    const rm = document.createElement('button');
+    rm.className = 'thumb-remove';
+    rm.textContent = '✕';
+    rm.setAttribute('aria-label', 'Remove image');
+    rm.onclick = () => { pendingImages.splice(i, 1); renderPending(); };
+    wrap.append(img, rm);
+    el.append(wrap);
+  });
+}
+function downscaleImage(file) {
+  return new Promise((resolve, reject) => {
+    const fr = new FileReader();
+    fr.onerror = () => reject(fr.error || new Error('read failed'));
+    fr.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error('invalid image'));
+      img.onload = () => {
+        const max = 1568;
+        let w = img.naturalWidth, h = img.naturalHeight;
+        if (w > max || h > max) {
+          const s = Math.min(max / w, max / h);
+          w = Math.max(1, Math.round(w * s));
+          h = Math.max(1, Math.round(h * s));
+        }
+        const cv = document.createElement('canvas');
+        cv.width = w;
+        cv.height = h;
+        const ctx = cv.getContext('2d');
+        ctx.fillStyle = '#fff';
+        ctx.fillRect(0, 0, w, h);
+        ctx.drawImage(img, 0, 0, w, h);
+        resolve(cv.toDataURL('image/jpeg', 0.8));
+      };
+      img.src = fr.result;
+    };
+    fr.readAsDataURL(file);
+  });
+}
+$('#attachBtn').onclick = () => $('#fileInput').click();
+$('#fileInput').addEventListener('change', async (e) => {
+  const files = Array.from(e.target.files || []);
+  e.target.value = '';
+  for (const f of files) {
+    if (pendingImages.length >= 4) break;
+    try { pendingImages.push(await downscaleImage(f)); } catch {}
+  }
+  renderPending();
+});
 
 // ---- chat ----
 async function errorText(res) {
@@ -501,16 +610,19 @@ function setStreaming(on) {
 async function send() {
   if (streaming) return;
   const text = input.value.trim();
-  if (!text) return;
+  if (!text && !pendingImages.length) return;
   if (!model) { openSheet('Models', 'models'); return; }
   input.value = '';
   autoGrow();
+  const content = ModelLib.userContent(text, pendingImages.slice());
+  pendingImages = [];
+  renderPending();
   const c = cur();
-  c.messages.push({ role: 'user', content: text });
+  c.messages.push({ role: 'user', content });
   const payload = c.messages
     .filter((m) => m.role !== 'error')
     .map((m) => ({ role: m.role, content: m.content }));
-  const msg = { role: 'assistant', content: '', reasoning: '', model };
+  const msg = { role: 'assistant', content: '', reasoning: '', model, streaming: true };
   c.messages.push(msg);
   const node = bubbleEl(msg);
   chatEl.append(node);
@@ -588,6 +700,7 @@ async function send() {
   } finally {
     abort = null;
     cancelStream = null;
+    msg.streaming = false;
     setStreaming(false);
     if (!failed) {
       const hasContent = !!(msg.content || msg.reasoning);
@@ -600,7 +713,7 @@ async function send() {
           id: streamGenId,
           ts: Date.now(),
           model,
-          prompt: text,
+          prompt: ModelLib.contentText(content),
           reply: msg.content,
           reasoning: msg.reasoning,
           tokens: msg.usage && msg.usage.total_tokens != null ? msg.usage.total_tokens : null,

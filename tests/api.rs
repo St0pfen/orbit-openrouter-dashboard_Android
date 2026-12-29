@@ -361,6 +361,8 @@ async fn static_routes_need_no_token() {
         ("/", "<html"),
         ("/style.css", "prefers-color-scheme"),
         ("/app.js", "localStorage"),
+        ("/lib.js", "MDLib"),
+        ("/uitest.html", "MDLib"),
     ] {
         let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
         let resp = app.clone().oneshot(req).await.unwrap();

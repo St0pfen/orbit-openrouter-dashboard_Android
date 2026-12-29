@@ -1,0 +1,232 @@
+// Shared frontend helpers: markdown rendering + model/content utilities.
+// Plain script (no modules): attaches to globalThis and module.exports for Node tests.
+
+const MDLib = {
+  parse(text) {
+    const lines = String(text == null ? '' : text).replace(/\r\n?/g, '\n').split('\n');
+    const blocks = [];
+    const fenceRe = /^```(\S*)\s*$/;
+    const closeRe = /^```\s*$/;
+    const headingRe = /^(#{1,6})\s+(.*)$/;
+    const ulRe = /^\s*[-*]\s+(.*)$/;
+    const olRe = /^\s*(\d+)[.)]\s+(.*)$/;
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+      if (!line.trim()) { i++; continue; }
+      const fence = line.match(fenceRe);
+      if (fence) {
+        const lang = fence[1] || '';
+        const buf = [];
+        i++;
+        while (i < lines.length && !closeRe.test(lines[i])) { buf.push(lines[i]); i++; }
+        if (i < lines.length) i++;
+        blocks.push({ type: 'code', lang, text: buf.join('\n') });
+        continue;
+      }
+      const h = line.match(headingRe);
+      if (h) {
+        blocks.push({ type: 'heading', level: h[1].length, text: h[2].trim() });
+        i++;
+        continue;
+      }
+      if (ulRe.test(line)) {
+        const items = [];
+        while (i < lines.length && ulRe.test(lines[i])) {
+          items.push(lines[i].match(ulRe)[1].trim());
+          i++;
+        }
+        blocks.push({ type: 'ul', items });
+        continue;
+      }
+      if (olRe.test(line)) {
+        const start = parseInt(line.match(olRe)[1], 10);
+        const items = [];
+        while (i < lines.length && olRe.test(lines[i])) {
+          items.push(lines[i].match(olRe)[2].trim());
+          i++;
+        }
+        blocks.push({ type: 'ol', start, items });
+        continue;
+      }
+      const buf = [];
+      while (i < lines.length && lines[i].trim()) {
+        const l = lines[i];
+        if (buf.length && (fenceRe.test(l) || headingRe.test(l) || ulRe.test(l) || olRe.test(l))) break;
+        buf.push(l);
+        i++;
+      }
+      blocks.push({ type: 'p', text: buf.join('\n').trim() });
+    }
+    return blocks;
+  },
+
+  // Build inline DOM nodes into parent using textContent only.
+  appendInline(parent, text) {
+    const doc = parent.ownerDocument || document;
+    const src = String(text == null ? '' : text);
+    const re = /`([^`]+)`|\*\*([^*]+)\*\*|\*([^*]+)\*|_([^_]+)_|\[([^\]]+)\]\(([^)]+)\)/g;
+    let last = 0;
+    let m;
+    const pushText = (s) => {
+      if (s) parent.append(doc.createTextNode(s));
+    };
+    while ((m = re.exec(src))) {
+      pushText(src.slice(last, m.index));
+      last = re.lastIndex;
+      if (m[1] != null) {
+        const code = doc.createElement('code');
+        code.textContent = m[1];
+        parent.append(code);
+      } else if (m[2] != null) {
+        const b = doc.createElement('strong');
+        b.textContent = m[2];
+        parent.append(b);
+      } else if (m[3] != null || m[4] != null) {
+        const em = doc.createElement('em');
+        em.textContent = m[3] != null ? m[3] : m[4];
+        parent.append(em);
+      } else if (m[5] != null) {
+        const url = m[6];
+        if (/^https?:\/\//i.test(url)) {
+          const a = doc.createElement('a');
+          a.href = url;
+          a.target = '_blank';
+          a.rel = 'noopener noreferrer';
+          a.textContent = m[5];
+          parent.append(a);
+        } else {
+          pushText(m[0]);
+        }
+      }
+    }
+    pushText(src.slice(last));
+    return parent;
+  },
+
+  render(el, text) {
+    const doc = el.ownerDocument || document;
+    el.textContent = '';
+    const copyText = (value, btn) => {
+      const done = () => {
+        btn.textContent = 'Copied';
+        setTimeout(() => { btn.textContent = 'Copy'; }, 1200);
+      };
+      const fallback = () => {
+        const ta = doc.createElement('textarea');
+        ta.value = value;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        doc.body.append(ta);
+        ta.select();
+        try { doc.execCommand('copy'); } catch {}
+        ta.remove();
+        done();
+      };
+      if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(value).then(done, fallback);
+      } else {
+        fallback();
+      }
+    };
+    for (const b of MDLib.parse(text)) {
+      if (b.type === 'code') {
+        const pre = doc.createElement('pre');
+        const code = doc.createElement('code');
+        code.textContent = b.text;
+        const btn = doc.createElement('button');
+        btn.className = 'copy-btn';
+        btn.type = 'button';
+        btn.textContent = 'Copy';
+        btn.onclick = () => copyText(b.text, btn);
+        pre.append(code, btn);
+        el.append(pre);
+      } else if (b.type === 'heading') {
+        const h = doc.createElement('h' + b.level);
+        MDLib.appendInline(h, b.text);
+        el.append(h);
+      } else if (b.type === 'ul' || b.type === 'ol') {
+        const list = doc.createElement(b.type);
+        if (b.type === 'ol' && b.start !== 1) list.start = b.start;
+        for (const item of b.items) {
+          const li = doc.createElement('li');
+          MDLib.appendInline(li, item);
+          list.append(li);
+        }
+        el.append(list);
+      } else {
+        const p = doc.createElement('p');
+        MDLib.appendInline(p, b.text);
+        el.append(p);
+      }
+    }
+  },
+};
+
+const ModelLib = {
+  contentText(content) {
+    if (content == null) return '';
+    if (typeof content === 'string') return content;
+    if (Array.isArray(content)) {
+      return content
+        .filter((p) => p && p.type === 'text' && typeof p.text === 'string')
+        .map((p) => p.text)
+        .join('\n');
+    }
+    return String(content);
+  },
+
+  userContent(text, imageUrls) {
+    const t = text == null ? '' : String(text);
+    const urls = Array.isArray(imageUrls) ? imageUrls : [];
+    if (!urls.length) return t;
+    const parts = [];
+    if (t) parts.push({ type: 'text', text: t });
+    for (const u of urls) parts.push({ type: 'image_url', image_url: { url: u } });
+    return parts;
+  },
+
+  filterModels(list, opts) {
+    const o = opts || {};
+    const q = String(o.q || '').trim().toLowerCase();
+    const favs = Array.isArray(o.favs) ? o.favs : [];
+    const filter = o.filter || 'all';
+    const sort = o.sort || 'name';
+    const out = (Array.isArray(list) ? list : []).filter((m) => {
+      if (q) {
+        const hay = ((m.name || '') + ' ' + (m.id || '')).toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      if (filter === 'fav') {
+        if (favs.indexOf(m.id) < 0) return false;
+      } else if (filter === 'free') {
+        if (!(Number(m.prompt || 0) === 0 && Number(m.completion || 0) === 0)) return false;
+      } else if (filter === 'vision') {
+        if (!Array.isArray(m.input_modalities) || m.input_modalities.indexOf('image') < 0) return false;
+      }
+      return true;
+    });
+    const byName = (a, b) =>
+      String(a.name || a.id || '').localeCompare(String(b.name || b.id || '')) ||
+      String(a.id || '').localeCompare(String(b.id || ''));
+    if (sort === 'price') {
+      // negative price = variable pricing (e.g. openrouter/auto): sort after all real prices
+      const price = (m) => { const p = Number(m.prompt || 0); return p < 0 ? Infinity : p; };
+      out.sort((a, b) => {
+        const pa = price(a), pb = price(b);
+        if (pa === pb) return byName(a, b);
+        return pa < pb ? -1 : 1;
+      });
+    } else {
+      out.sort(byName);
+    }
+    return out;
+  },
+};
+
+globalThis.MDLib = MDLib;
+globalThis.ModelLib = ModelLib;
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = { MDLib, ModelLib };
+}

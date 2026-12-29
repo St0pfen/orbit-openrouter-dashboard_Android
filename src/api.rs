@@ -13,6 +13,8 @@ use serde_json::{json, Value};
 const INDEX: &str = include_str!("../web/index.html");
 const CSS: &str = include_str!("../web/style.css");
 const JS: &str = include_str!("../web/app.js");
+const LIB: &str = include_str!("../web/lib.js");
+const UITEST: &str = include_str!("../web/uitest.html");
 
 pub fn router(state: AppState) -> Router {
     let api = Router::new()
@@ -27,6 +29,8 @@ pub fn router(state: AppState) -> Router {
         .route("/", get(index))
         .route("/style.css", get(css))
         .route("/app.js", get(js))
+        .route("/lib.js", get(lib))
+        .route("/uitest.html", get(uitest))
         .nest("/api", api)
         .with_state(state)
 }
@@ -50,6 +54,14 @@ async fn css() -> Response {
 
 async fn js() -> Response {
     ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], JS).into_response()
+}
+
+async fn lib() -> Response {
+    ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], LIB).into_response()
+}
+
+async fn uitest() -> Response {
+    ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], UITEST).into_response()
 }
 
 fn passthrough_status(code: u16) -> StatusCode {

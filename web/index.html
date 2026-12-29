@@ -14,7 +14,10 @@
   <button id="chatsBtn" class="pill icon" aria-label="Conversations">☰</button>
 </header>
 <main id="chat" aria-live="polite"></main>
+<div id="pending" class="pending" hidden></div>
 <footer>
+  <input id="fileInput" type="file" accept="image/*" multiple hidden>
+  <button id="attachBtn" class="pill icon" aria-label="Attach images">＋</button>
   <textarea id="input" rows="1" placeholder="Message…" autocomplete="off"></textarea>
   <button id="send">Send</button>
 </footer>
@@ -34,6 +37,7 @@
     <button type="submit">Save</button>
   </form>
 </div>
+<script src="/lib.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>
