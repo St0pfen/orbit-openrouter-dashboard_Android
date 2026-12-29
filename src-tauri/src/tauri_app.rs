@@ -45,7 +45,7 @@ impl AppState {
         self.client
             .request(method, format!("{}{}", self.base_url, path))
             .bearer_auth(key)
-            .header("X-OpenRouter-Title", "OpenRouter Mobile")
+            .header("X-OpenRouter-Title", "Orbit")
             .header("X-OpenRouter-App-Visibility", "hidden")
     }
 }

@@ -1,5 +1,7 @@
 # openrouter-mobile
 
+Display name: **Orbit - OpenRouter Dashboard** (package `de.st0pfen.openroutermobile`).
+
 Lean, mobile-first OpenRouter chat client. One UI (`web/`), two runtimes:
 
 | Runtime | Purpose | Build |

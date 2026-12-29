@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "OpenRouter Mobile",
+  "productName": "Orbit",
   "version": "0.1.0",
   "identifier": "de.st0pfen.openroutermobile",
   "build": {
@@ -10,7 +10,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "OpenRouter Mobile",
+        "title": "Orbit - OpenRouter Dashboard",
         "width": 390,
         "height": 844,
         "resizable": true
