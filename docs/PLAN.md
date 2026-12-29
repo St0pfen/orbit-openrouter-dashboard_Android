@@ -290,3 +290,52 @@ browser without a phone or API key.
 - One local commit on main, no push; no Android build, no adb.
 - Explicitly out of scope: markdown tables, syntax highlighting, image
   lightbox, model-list cache, dragging.
+
+## 8. Activity & Logs expansion (v1.3, 2026-12-29)
+
+### 8.1 New pure helpers in `web/lib.js` (tested in Node)
+
+- `ActivityLib.aggregate(rows, {days, model})` →
+  `{days: [{date, requests, tokens, usage, models: [row]}], total: {requests, tokens, usage}}`
+  - `days`: lookback window counted back from the **newest date present in rows**
+    (inclusive; default 30) — no dependence on the wall clock, so it is testable.
+  - `model`: case-insensitive substring filter on `row.model` (empty = all).
+  - `tokens` per row = `prompt_tokens + completion_tokens` (as before); `usage` = `usage`.
+  - Days sorted newest first; `models` sorted by model name; rows without a
+    valid `YYYY-MM-DD` date are ignored. Empty rows → `{days: [], total: all zero}`.
+  - Replaces `aggregateActivity` in `app.js` (delete it there).
+- `LogLib.filter(logs, q)` → case-insensitive substring match over
+  `prompt`, `reply`, `reasoning`, `model`; empty query returns all in order.
+- `LogLib.totals(logs)` → `{count, tokens, cost}` (sum of non-null token/cost fields).
+
+### 8.2 Activity view (`web/app.js` + `style.css`)
+
+- Filter bar inside the activity sheet: range chips `7d · 14d · 30d` (state var
+  `activityDays`, default 30) and a model filter input (`placeholder="Filter model…"`)
+  that re-renders from the **cached** rows without refetching.
+- Activity rows are fetched once per sheet open (and via a `Refresh` button in the
+  toolbar); the summary line shows `{days}d · N req · N tok · $x` from
+  `ActivityLib.aggregate(...).total` and the day/model rows come from its `days`.
+- Empty result → note `No activity in this range.`
+
+### 8.3 Logs view (`web/app.js` + `style.css`)
+
+- The existing `#search` field is shown in logs mode too (`placeholder="Search logs…"`)
+  and filters via `LogLib.filter`; the input handler only re-renders (no refetch).
+- Totals line above the list: `N entries · N tok · $x` from `LogLib.totals`
+  (when a query is active: `X of Y entries …`).
+- Each log row gets a `✕` delete button (`aria-label="Delete log entry"`) that
+  removes the entry from `logs` and saves; tapping the row still opens the detail.
+- A `Clear all` row at the top (only when `logs.length > 0`) asks `confirm()` and
+  clears all logs plus the active detail view.
+- Log detail unchanged (back button, prompt/reply/reasoning, server metadata).
+
+### 8.4 Tests (red first) & scope
+
+- `node --test tests/lib.test.mjs`: ActivityLib.aggregate (grouping, token/cost
+  sums, 7/30-day window relative to newest row, model substring filter, ignores
+  invalid dates, empty input), LogLib.filter, LogLib.totals.
+- Existing tests stay green (`node --test`, `cargo test`, `cargo test --manifest-path
+  src-tauri/Cargo.toml --no-default-features`).
+- No server/Rust changes. One local commit on main, no push, no Android build, no adb.
+- Out of scope: export, per-model charts, log editing, server-side log list.
