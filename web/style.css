@@ -515,3 +515,61 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.5); }
   font-size: 14px;
 }
 .log-server { padding-bottom: 8px; }
+
+/* ---- dashboard activity + account card ---- */
+.bar {
+  height: 6px;
+  margin: 2px 10px 6px;
+  border-radius: 999px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  overflow: hidden;
+}
+.bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+}
+.activity-updated {
+  padding: 0 10px 4px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.stat-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  padding: 4px 6px 10px;
+}
+.stat {
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg);
+  min-width: 0;
+}
+.stat-val {
+  font-size: 15px;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+.stat-label {
+  font-size: 11px;
+  color: var(--muted);
+}
+.day-block { border-bottom: 1px solid var(--line); }
+.day-block .act-row { border-bottom: 0; }
+.model-rank {
+  padding: 0 10px 8px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.top-model { border-bottom: 1px solid var(--line); }
+.account-card {
+  margin: 8px 6px 4px;
+  padding: 8px 8px 6px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg);
+}
+.account-card .kv-line { padding: 2px 2px; font-size: 13px; }

@@ -11,7 +11,7 @@ let modelFilter = 'all', modelSort = 'name';
 let curId = localStorage.getItem(CUR_KEY), model = localStorage.getItem(MODEL_KEY) || '';
 let abort = null, streaming = false, afterToken = null, sheetMode = '';
 let streamSeq = 0, activeStream = 0, cancelStream = null, activeLog = null;
-let activityDays = 30, activityModel = '', lastActivityRows = null;
+let activityDays = 30, activityModel = '', lastActivityRows = null, activityFetchedAt = null;
 const TAURI = !!(window.__TAURI__ && window.__TAURI__.core);
 const invoke = TAURI ? window.__TAURI__.core.invoke : null;
 const chatEl = $('#chat'), input = $('#input'), sendBtn = $('#send'), sheet = $('#sheet');
@@ -289,6 +289,20 @@ async function fetchJson(path) {
   return r.json();
 }
 function money(v, digits) { return '$' + Number(v || 0).toFixed(digits == null ? 4 : digits); }
+function compactNum(v) {
+  const n = Number(v || 0), a = Math.abs(n);
+  if (a >= 1e6) return (n / 1e6).toFixed(1).replace(/\.0$/, '') + 'M';
+  if (a >= 1e3) return (n / 1e3).toFixed(1).replace(/\.0$/, '') + 'k';
+  return String(Math.round(n));
+}
+function dash(v) { return v == null || v === '' ? '—' : String(v); }
+function barEl(pct) {
+  const bar = div('bar');
+  const fill = div('bar-fill');
+  fill.style.width = Math.max(0, Math.min(100, Number(pct || 0))).toFixed(1) + '%';
+  bar.append(fill);
+  return bar;
+}
 
 async function renderCredits(body) {
   body.append(div('sheet-note', 'Loading…'));
@@ -304,6 +318,7 @@ async function renderCredits(body) {
     const total = Number(c.total_credits || 0), used = Number(c.total_usage || 0);
     body.append(div('credits-big', '$' + (total - used).toFixed(2)));
     body.append(div('sheet-note', 'remaining'));
+    body.append(barEl(total > 0 ? ((total - used) / total) * 100 : 0));
     body.append(div('kv-line', 'used ' + money(used, 2) + ' / total ' + money(total, 2)));
     body.append(div(
       'kv-line',
@@ -313,6 +328,15 @@ async function renderCredits(body) {
       ? 'key limit ' + money(k.limit, 2) + (k.limit_remaining != null ? ' · ' + money(k.limit_remaining, 2) + ' left' : '')
       : 'key limit: none';
     body.append(div('kv-line', limitLine));
+    const keyType = k.is_provisioning_key ? 'provisioning' : k.is_management_key ? 'management' : 'inference';
+    const tier = k.is_free_tier === true ? 'free' : k.is_free_tier === false ? 'paid' : '—';
+    const byok = k.include_byok_in_limit === true ? 'yes' : k.include_byok_in_limit === false ? 'no' : '—';
+    const card = div('account-card');
+    card.append(
+      div('kv-line', 'key: ' + dash(k.label) + ' · type: ' + keyType + ' · tier: ' + tier),
+      div('kv-line', 'limit reset: ' + dash(k.limit_reset) + ' · expires: ' + dash(k.expires_at) + ' · BYOK in limit: ' + byok)
+    );
+    body.append(card);
   } catch (e) {
     if (sheetMode !== 'credits') return;
     body.innerHTML = '';
@@ -389,6 +413,7 @@ async function renderActivity(body) {
       }
       if (sheetMode !== 'activity') return;
       lastActivityRows = Array.isArray(rows) ? rows : [];
+      activityFetchedAt = new Date();
     } catch (e) {
       if (sheetMode !== 'activity') return;
       body.innerHTML = '';
@@ -428,7 +453,12 @@ function paintActivity(body) {
   modelInput.autocomplete = 'off';
   modelInput.value = activityModel;
   modelInput.addEventListener('input', () => { activityModel = modelInput.value; paintActivityList(list); });
-  body.append(toolbar, modelInput, list);
+  body.append(toolbar);
+  if (activityFetchedAt) {
+    const p = (n) => String(n).padStart(2, '0');
+    body.append(div('activity-updated', 'Updated ' + p(activityFetchedAt.getHours()) + ':' + p(activityFetchedAt.getMinutes())));
+  }
+  body.append(modelInput, list);
   paintActivityList(list);
 }
 
@@ -436,19 +466,50 @@ function paintActivityList(list) {
   list.innerHTML = '';
   const agg = ActivityLib.aggregate(lastActivityRows || [], { days: activityDays, model: activityModel });
   list.append(div('activity-sum', activityDays + 'd · ' + agg.total.requests + ' req · ' + agg.total.tokens + ' tok · ' + money(agg.total.usage)));
+  const grid = div('stat-grid');
+  for (const [label, val] of [
+    ['Cost', money(agg.total.usage)],
+    ['Requests', String(agg.total.requests)],
+    ['Tokens', compactNum(agg.total.tokens)],
+    ['Prompt', compactNum(agg.total.prompt_tokens)],
+    ['Completion', compactNum(agg.total.completion_tokens)],
+    ['Avg / req', money(agg.total.avg)],
+  ]) {
+    const card = div('stat');
+    card.append(div('stat-val', val), div('stat-label', label));
+    grid.append(card);
+  }
+  list.append(grid);
   if (!agg.days.length) {
     list.append(div('sheet-note', 'No activity in this range.'));
     return;
   }
+  list.append(div('section-title', 'Daily spend (UTC)'));
+  const maxDay = Math.max(...agg.days.map((d) => Number(d.usage || 0)), 0) || 1;
   for (const d of agg.days) {
-    list.append(div('day-head', d.date + ' · ' + d.requests + ' req · ' + d.tokens + ' tok · ' + money(d.usage)));
+    const block = div('day-block');
+    block.append(div('day-head', d.date + ' · ' + d.requests + ' req · ' + d.tokens + ' tok · ' + money(d.usage)));
+    block.append(barEl((Number(d.usage || 0) / maxDay) * 100));
     for (const r of d.models) {
       const tok = Number(r.prompt_tokens || 0) + Number(r.completion_tokens || 0);
-      list.append(div(
+      block.append(div(
         'act-row',
         d.date + ' · ' + (r.model || '') + ' · ' + Number(r.requests || 0) + ' req · ' + tok + ' tok · ' + money(r.usage)
       ));
     }
+    list.append(block);
+  }
+  list.append(div('section-title', 'Top models'));
+  const top = agg.byModel.slice(0, 8);
+  const maxModel = Math.max(...top.map((m) => Number(m.usage || 0)), 0) || 1;
+  for (const m of top) {
+    const block = div('top-model');
+    block.append(barEl((Number(m.usage || 0) / maxModel) * 100));
+    block.append(div(
+      'model-rank',
+      m.model + ' · ' + money(m.usage) + ' · ' + m.requests + ' req · ' + m.tokens + ' tok'
+    ));
+    list.append(block);
   }
 }
 

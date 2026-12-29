@@ -53,7 +53,9 @@ async fn mock_key(State(()): State<()>, h: HeaderMap) -> Response {
     }
     Json(json!({"data": {
         "label": "secret-label", "usage": 1.5, "usage_daily": 0.25, "usage_weekly": 0.75, "usage_monthly": 1.5,
-        "limit": 10.0, "limit_remaining": 8.5, "is_free_tier": false, "rate_limit": {}
+        "limit": 10.0, "limit_remaining": 8.5, "is_management_key": false, "is_provisioning_key": false,
+        "limit_reset": "monthly", "expires_at": "2027-01-01T00:00:00Z", "is_free_tier": false,
+        "include_byok_in_limit": true, "byok_usage": 0.42, "rate_limit": {}
     }}))
     .into_response()
 }
@@ -230,7 +232,13 @@ async fn key_returns_trimmed_credit_info() {
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(
         body_json(resp).await,
-        json!({"usage": 1.5, "usage_daily": 0.25, "usage_weekly": 0.75, "usage_monthly": 1.5, "limit": 10.0, "limit_remaining": 8.5})
+        json!({
+            "usage": 1.5, "usage_daily": 0.25, "usage_weekly": 0.75, "usage_monthly": 1.5,
+            "limit": 10.0, "limit_remaining": 8.5, "label": "secret-label",
+            "is_management_key": false, "is_provisioning_key": false, "limit_reset": "monthly",
+            "expires_at": "2027-01-01T00:00:00Z", "is_free_tier": false,
+            "include_byok_in_limit": true, "byok_usage": 0.42
+        })
     );
 }
 

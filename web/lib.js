@@ -236,8 +236,8 @@ const ActivityLib = {
     const valid = (Array.isArray(rows) ? rows : [])
       .map((r) => ({ row: r, date: String((r && r.date) || '').slice(0, 10) }))
       .filter((x) => x.row && DATE_RE.test(x.date));
-    const zero = { requests: 0, tokens: 0, usage: 0 };
-    if (!valid.length) return { days: [], total: { ...zero } };
+    const zero = { requests: 0, tokens: 0, usage: 0, prompt_tokens: 0, completion_tokens: 0, avg: 0 };
+    if (!valid.length) return { days: [], total: { ...zero }, byModel: [] };
 
     let newest = valid[0].date;
     for (const x of valid) if (x.date > newest) newest = x.date;
@@ -249,26 +249,47 @@ const ActivityLib = {
     };
 
     const byDate = new Map();
-    const total = { ...zero };
+    const byModelMap = new Map();
+    const total = { requests: 0, tokens: 0, usage: 0, prompt_tokens: 0, completion_tokens: 0, avg: 0 };
     for (const { row, date } of valid) {
       if (startMsOf(date) < startMs) continue;
       if (model && String(row.model || '').toLowerCase().indexOf(model) < 0) continue;
-      if (!byDate.has(date)) byDate.set(date, { date, requests: 0, tokens: 0, usage: 0, models: [] });
+      if (!byDate.has(date)) {
+        byDate.set(date, { date, requests: 0, tokens: 0, usage: 0, prompt_tokens: 0, completion_tokens: 0, models: [] });
+      }
       const g = byDate.get(date);
       const req = Number(row.requests || 0);
-      const tok = Number(row.prompt_tokens || 0) + Number(row.completion_tokens || 0);
+      const prompt = Number(row.prompt_tokens || 0);
+      const completion = Number(row.completion_tokens || 0);
+      const tok = prompt + completion;
       const usage = Number(row.usage || 0);
       g.requests += req;
       g.tokens += tok;
       g.usage += usage;
+      g.prompt_tokens += prompt;
+      g.completion_tokens += completion;
       g.models.push(row);
+      const name = String(row.model || '').trim() || '(unknown)';
+      if (!byModelMap.has(name)) {
+        byModelMap.set(name, { model: name, requests: 0, tokens: 0, usage: 0 });
+      }
+      const gm = byModelMap.get(name);
+      gm.requests += req;
+      gm.tokens += tok;
+      gm.usage += usage;
       total.requests += req;
       total.tokens += tok;
       total.usage += usage;
+      total.prompt_tokens += prompt;
+      total.completion_tokens += completion;
     }
+    total.avg = total.requests > 0 ? total.usage / total.requests : 0;
     const out = [...byDate.values()].sort((a, b) => b.date.localeCompare(a.date));
     for (const d of out) d.models.sort((a, b) => String(a.model || '').localeCompare(String(b.model || '')));
-    return { days: out, total };
+    const byModel = [...byModelMap.values()].sort(
+      (a, b) => b.usage - a.usage || a.model.localeCompare(b.model)
+    );
+    return { days: out, total, byModel };
   },
 };
 

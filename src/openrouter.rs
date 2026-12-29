@@ -39,7 +39,7 @@ pub fn trim_models(v: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-/// Credit info reduced to what the header chip needs.
+/// Credit info reduced to what the header chip and account card show.
 pub fn trim_key(v: &Value) -> Value {
     let d = &v["data"];
     json!({
@@ -49,6 +49,14 @@ pub fn trim_key(v: &Value) -> Value {
         "usage_monthly": d["usage_monthly"],
         "limit": d["limit"],
         "limit_remaining": d["limit_remaining"],
+        "label": d["label"],
+        "is_management_key": d["is_management_key"],
+        "is_provisioning_key": d["is_provisioning_key"],
+        "limit_reset": d["limit_reset"],
+        "expires_at": d["expires_at"],
+        "is_free_tier": d["is_free_tier"],
+        "include_byok_in_limit": d["include_byok_in_limit"],
+        "byok_usage": d["byok_usage"],
     })
 }
 
@@ -192,11 +200,20 @@ mod tests {
     fn trims_key_to_credit_fields() {
         let upstream = json!({"data": {
             "label": "secret-label", "usage": 1.5, "usage_daily": 0.25, "usage_weekly": 0.75,
-            "usage_monthly": 1.5, "limit": 10.0, "limit_remaining": 8.5, "is_free_tier": false
+            "usage_monthly": 1.5, "limit": 10.0, "limit_remaining": 8.5,
+            "is_management_key": false, "is_provisioning_key": false, "limit_reset": "monthly",
+            "expires_at": "2027-01-01T00:00:00Z", "is_free_tier": false,
+            "include_byok_in_limit": true, "byok_usage": 0.42, "extra": "ignored"
         }});
         assert_eq!(
             trim_key(&upstream),
-            json!({"usage": 1.5, "usage_daily": 0.25, "usage_weekly": 0.75, "usage_monthly": 1.5, "limit": 10.0, "limit_remaining": 8.5})
+            json!({
+                "usage": 1.5, "usage_daily": 0.25, "usage_weekly": 0.75, "usage_monthly": 1.5,
+                "limit": 10.0, "limit_remaining": 8.5,
+                "label": "secret-label", "is_management_key": false, "is_provisioning_key": false,
+                "limit_reset": "monthly", "expires_at": "2027-01-01T00:00:00Z",
+                "is_free_tier": false, "include_byok_in_limit": true, "byok_usage": 0.42
+            })
         );
     }
 

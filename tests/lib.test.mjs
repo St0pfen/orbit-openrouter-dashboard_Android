@@ -199,7 +199,8 @@ test('aggregate: 7-day window is relative to the newest row date, not the wall c
   const res = ActivityLib.aggregate(old, { days: 7 });
   // window 2020-01-04 .. 2020-01-10 inclusive: 2020-01-03 is outside
   assert.deepEqual(res.days.map((d) => d.date), ['2020-01-10', '2020-01-04']);
-  assert.deepEqual(res.total, { requests: 2, tokens: 4, usage: res.total.usage });
+  assert.equal(res.total.requests, 2);
+  assert.equal(res.total.tokens, 4);
 });
 
 test('aggregate: model filter is a case-insensitive substring on row.model', () => {
@@ -227,9 +228,72 @@ test('aggregate: ignores rows without a valid YYYY-MM-DD date', () => {
   assert.equal(res.total.tokens, 5);
 });
 
+const EMPTY_AGG = {
+  days: [],
+  total: { requests: 0, tokens: 0, usage: 0, prompt_tokens: 0, completion_tokens: 0, avg: 0 },
+  byModel: [],
+};
+
 test('aggregate: empty or non-array input gives zero totals', () => {
-  assert.deepEqual(ActivityLib.aggregate([], { days: 30 }), { days: [], total: { requests: 0, tokens: 0, usage: 0 } });
-  assert.deepEqual(ActivityLib.aggregate(null, {}), { days: [], total: { requests: 0, tokens: 0, usage: 0 } });
+  assert.deepEqual(ActivityLib.aggregate([], { days: 30 }), EMPTY_AGG);
+  assert.deepEqual(ActivityLib.aggregate(null, {}), EMPTY_AGG);
+});
+
+test('aggregate v2: total includes prompt, completion tokens and avg', () => {
+  const res = ActivityLib.aggregate(actRows, { days: 30 });
+  assert.equal(res.total.prompt_tokens, 1310);
+  assert.equal(res.total.completion_tokens, 155);
+  assert.ok(Math.abs(res.total.avg - 0.131 / 7) < 1e-9);
+  assert.equal(res.total.tokens, res.total.prompt_tokens + res.total.completion_tokens);
+});
+
+test('aggregate v2: days carry prompt and completion token sums', () => {
+  const res = ActivityLib.aggregate(actRows, { days: 30 });
+  assert.equal(res.days[0].prompt_tokens, 110);
+  assert.equal(res.days[0].completion_tokens, 55);
+  assert.equal(res.days[1].prompt_tokens, 200);
+  assert.equal(res.days[1].completion_tokens, 100);
+  assert.equal(res.days[2].prompt_tokens, 1000);
+  assert.equal(res.days[2].completion_tokens, 0);
+});
+
+test('aggregate v2: byModel sums per model sorted by usage desc then name', () => {
+  const res = ActivityLib.aggregate(actRows, { days: 30 });
+  assert.deepEqual(res.byModel.map((m) => m.model), ['A/alpha', 'B/beta']);
+  const alpha = res.byModel[0];
+  assert.equal(alpha.requests, 5);
+  assert.equal(alpha.tokens, 1315);
+  assert.ok(Math.abs(alpha.usage - 0.121) < 1e-9);
+  const beta = res.byModel[1];
+  assert.equal(beta.requests, 2);
+  assert.equal(beta.tokens, 150);
+  assert.ok(Math.abs(beta.usage - 0.01) < 1e-9);
+});
+
+test('aggregate v2: byModel respects window and model filter', () => {
+  const res = ActivityLib.aggregate(actRows, { days: 7, model: 'alpha' });
+  assert.deepEqual(res.byModel.map((m) => m.model), ['A/alpha']);
+  assert.equal(res.byModel[0].requests, 4);
+  assert.equal(res.byModel[0].tokens, 315);
+});
+
+test('aggregate v2: byModel puts missing model under (unknown)', () => {
+  const rows = [
+    { date: '2026-12-28', requests: 1, prompt_tokens: 2, completion_tokens: 3, usage: 0.02 },
+    { date: '2026-12-28', model: null, requests: 1, prompt_tokens: 1, completion_tokens: 1, usage: 0.01 },
+    { date: '2026-12-28', model: 'm/one', requests: 1, prompt_tokens: 1, completion_tokens: 0, usage: 0.02 },
+  ];
+  const res = ActivityLib.aggregate(rows, { days: 30 });
+  assert.deepEqual(res.byModel.map((m) => m.model), ['(unknown)', 'm/one']);
+  assert.equal(res.byModel[0].requests, 2);
+  assert.equal(res.byModel[0].tokens, 7);
+  assert.ok(Math.abs(res.byModel[0].usage - 0.03) < 1e-9);
+});
+
+test('aggregate v2: avg is zero when there are no requests', () => {
+  const rows = [{ date: '2026-12-28', model: 'm', requests: 0, prompt_tokens: 1, completion_tokens: 2, usage: 0.01 }];
+  const res = ActivityLib.aggregate(rows, { days: 30 });
+  assert.equal(res.total.avg, 0);
 });
 
 // ---- LogLib.filter ----
