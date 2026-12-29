@@ -391,3 +391,50 @@ We adopt the *ideas* in our own layout.
 - One local commit on main, no push, no Android build, no adb.
 - Out of scope: new tabs/navigation, ads, purchase/restore, Settings screen,
   charts library, per-day UTC bucketing of local logs.
+
+## 10. Glassmorphism design pass (v1.5, 2026-12-29)
+
+Reference: NN/g "Glassmorphism: Definition and Best Practices" (Megan Brown, 2024).
+Rules taken from it and applied to our UI:
+
+- Use glass **sparingly** to create depth: only on the app chrome (header, footer),
+  the bottom sheet (`dialog`), the chat bubbles (assistant only) and the stat/account
+  cards. Content areas that carry small text keep a solid-enough fill for contrast.
+- **More blur, low translucency**: blur 18–28px + saturate(140–160%) with a fill
+  that is mostly opaque (dark ≈ 78–82 %, light ≈ 70–78 %), so the busy chat
+  scrolling behind the sheet does not hurt readability.
+- **Strokes and gradients** add the glass edge: 1px rgba border (white 10–14 % in
+  dark, black 6–8 % in light) + a 1px inset top highlight on the glass surfaces;
+  stat/account cards get a subtle diagonal gradient fill.
+- **Accessible fallback**: `@media (prefers-reduced-transparency: reduce)` and
+  `@media (prefers-contrast: more)` replace all glass fills with the solid theme
+  colours and drop the blur; `@supports not (backdrop-filter: ...)` gets the same
+  solid fallback. The user bubble and primary buttons stay opaque (white text on
+  solid accent).
+- An **ambient background** (fixed radial gradients, low intensity, theme-aware)
+  gives the glass something to blur — no busy imagery, no wallpapers.
+
+### 10.1 Where (all in `web/style.css`, no JS changes)
+
+- `:root` / dark `:root` gain glass tokens: `--glass`, `--glass-strong`,
+  `--glass-border`, `--glass-hi` (inset highlight), `--blur`, `--blur-lg`.
+- `body` gets the fixed ambient gradient layer (behind all content; `background-attachment: fixed`).
+- `header`, `footer`: translucent + blur, thin glass border instead of the hard line.
+- `.pill`, `.chip`, `textarea`, `#search`, `.activity-model`: subtle glass fills.
+- `dialog`: glass sheet (blur-lg, strong fill, top highlight, soft shadow) +
+  `dialog::backdrop` darker with slight blur.
+- `.msg.assistant`: light glass fill + blur; `.msg.user` unchanged (opaque accent).
+- `.stat`, `.account-card`, `.credits-big` context: gradient + glass border.
+- `#tokenForm` card may get the same glass treatment on `#tokenScreen` ambient.
+- Light theme mirrors the tokens (white glass, dark hairlines).
+
+### 10.2 Verification
+
+- No unit tests (CSS-only); `node --test tests/lib.test.mjs`, `cargo test` and
+  `cargo test --manifest-path src-tauri/Cargo.toml --no-default-features` must
+  stay green.
+- Visual check in Chromium against the preview server (`/` and `/uitest.html`)
+  and a device screenshot after the APK build (done by the parent).
+- One local commit on main, no push, no Android build, no adb.
+
+Out of scope: glass on the model list rows, animations, blurred images, themes.
