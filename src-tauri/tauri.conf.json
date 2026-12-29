@@ -7,6 +7,15 @@
     "frontendDist": "../web"
   },
   "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "OpenRouter Mobile",
+        "width": 390,
+        "height": 844,
+        "resizable": true
+      }
+    ],
     "withGlobalTauri": true,
     "security": {
       "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://ipc.localhost"

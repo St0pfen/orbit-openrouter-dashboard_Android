@@ -123,19 +123,29 @@ later. Consequences:
   `keystore.properties` and any keystore. Release signing + Play upload are a
   later, separate step (own keystore outside the repo).
 
-## Verification status (2026-12-28)
+## Verification status (2026-12-29)
 
 - Server crate: 9 tests green; live e2e (454 models, SSE stream, browser UI at 390 px).
-- App logic: 9 tests green (`--no-default-features`, host has no glib).
+- App logic: 9 tests green (`--no-default-features`, host has no glib);
+  `src-tauri/tests/config.rs` guards that `app.windows` declares the `main`
+  window the capability expects.
 - Frontend Tauri transport (invoke + Channel) exercised in Chromium via an IPC shim
   against the preview server: key screen, save, model picker, streaming answer
   with reasoning + usage line.
 - Release APK built and signed with the Android debug keystore
   (`dist/openrouter-mobile-0.1.0-arm64-debugsigned.apk`, arm64-v8a, 15 MB).
-- Emulator (TCG, no KVM): APK installs and MainActivity launches, but the WebView
-  renderer never spawns under software emulation (white screen, system ANRs). No
-  runtime proof on Android yet — needs a real device.
-- Open: Play upload keystore + AAB, real-device smoke test.
+- **Real device** (Samsung SM-F776B, Android 17 / API 37, wireless ADB, 2026-12-29):
+  - Bug found: blank screen on the phone — `app.windows` was missing from
+    `tauri.conf.json`, so `tauri::app::setup` created no WebView at all (view
+    hierarchy had no `android.webkit.WebView`, no chromium logs, no panic).
+    The emulator symptom looked like a TCG limit but was this config gap;
+    `src-tauri/tests/config.rs` now guards the declaration.
+  - After the fix: key screen renders (`docs/device-key-screen.png`), the
+    73-char OpenRouter key is stored, model list + key info load (credit chip
+    `$0.20 today`), streaming chat works: `Say ok one word please` → `ok`
+    with reasoning block + `moonshotai/kimi-k3.2-flash · 133 tok · $0.0001`
+    (`docs/device-chat.png`).
+- Open: Play upload keystore + AAB, release (non-debug) keystore.
 
 ## 5. Tests (red first)
 
