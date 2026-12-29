@@ -454,3 +454,14 @@ so the display name carries the keyword (28 chars, fits the 30-char title limit)
 - Package identifier `de.st0pfen.openroutermobile` and repo name stay unchanged;
   the README notes the display name.
 - No test changes needed (no logic touched); rebuild the APK afterwards (parent).
+
+## 12. App icon "Orbit" (v1.6, 2026-12-29)
+
+- New launcher icon: glossy dark-glass sphere with a tilted light-blue orbit
+  ring on the ambient navy/violet/teal background, matching the glass UI.
+- Motif kept inside the central ~55 % of the square so the Android adaptive
+  mask (central 66 % of the 108dp canvas) does not clip the ring — verified by
+  cropping the source to the mask before generating the icon set.
+- Source PNG (1600×1600) committed as `src-tauri/icons/source.png`; all sizes
+  and the Android mipmaps regenerated with `cargo tauri icon <source>`.
+- No code/tests touched.
