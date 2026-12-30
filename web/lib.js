@@ -385,6 +385,20 @@ const LogLib = {
     }
     return { count: list.length, tokens, cost };
   },
+
+  // True when a finished stream deserves a log entry, including streams the
+  // user cancelled: keep it if any content/reasoning or usage was received.
+  shouldLogStream(state) {
+    const s = state || {};
+    if (s.failed) return false;
+    const hasContent = !!(s.content || s.reasoning);
+    const u = s.usage;
+    const hasUsage = !!(u && typeof u === 'object' && (
+      u.total_tokens != null || u.prompt_tokens != null ||
+      u.completion_tokens != null || u.cost != null
+    ));
+    return hasContent || hasUsage;
+  },
 };
 
 const StorageLib = {

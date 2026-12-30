@@ -339,6 +339,29 @@ test('totals: empty input yields zeros', () => {
   assert.deepEqual(LogLib.totals(null), { count: 0, tokens: 0, cost: 0 });
 });
 
+// ---- LogLib.shouldLogStream ----
+
+test('shouldLogStream: logs finished streams with content or usage', () => {
+  assert.equal(LogLib.shouldLogStream({ content: 'hi' }), true);
+  assert.equal(LogLib.shouldLogStream({ reasoning: 'think' }), true);
+  assert.equal(LogLib.shouldLogStream({ usage: { total_tokens: 5 } }), true);
+  assert.equal(LogLib.shouldLogStream({ usage: { cost: 0.01 } }), true);
+});
+
+test('shouldLogStream: cancelled streams log when content or usage exists', () => {
+  assert.equal(LogLib.shouldLogStream({ content: 'partial', cancelled: true }), true);
+  assert.equal(LogLib.shouldLogStream({ reasoning: 'partial', cancelled: true }), true);
+  assert.equal(LogLib.shouldLogStream({ content: '', usage: { prompt_tokens: 3 }, cancelled: true }), true);
+});
+
+test('shouldLogStream: empty cancelled or failed streams are not logged', () => {
+  assert.equal(LogLib.shouldLogStream({ cancelled: true }), false);
+  assert.equal(LogLib.shouldLogStream({ content: '', reasoning: '', usage: null, cancelled: true }), false);
+  assert.equal(LogLib.shouldLogStream({ usage: {} }), false);
+  assert.equal(LogLib.shouldLogStream({ content: 'x', failed: true }), false);
+  assert.equal(LogLib.shouldLogStream(null), false);
+});
+
 // ---- StorageLib ----
 
 test('safeParseArray: valid JSON array returns it', () => {

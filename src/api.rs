@@ -1,4 +1,6 @@
-use crate::openrouter::{trim_activity, trim_credits, trim_generation, trim_key, trim_models};
+use crate::openrouter::{
+    chat_request_body, trim_activity, trim_credits, trim_generation, trim_key, trim_models,
+};
 use crate::AppState;
 use axum::body::Body;
 use axum::extract::rejection::JsonRejection;
@@ -287,13 +289,7 @@ async fn chat(
             return (status, Json(json!({"error": rejection.body_text()}))).into_response();
         }
     };
-    let mut body = json!({"model": req.model, "messages": req.messages, "stream": true});
-    if let Some(t) = req.temperature {
-        body["temperature"] = json!(t);
-    }
-    if let Some(m) = req.max_tokens {
-        body["max_tokens"] = json!(m);
-    }
+    let body = chat_request_body(&req.model, &req.messages, req.temperature, req.max_tokens);
     let resp = match tokio::time::timeout(
         crate::STREAM_HANDSHAKE_TIMEOUT,
         st.stream_client
