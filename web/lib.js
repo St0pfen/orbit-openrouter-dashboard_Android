@@ -353,7 +353,35 @@ const MDLib = {
   },
 };
 
+function pricingNum(v) {
+  if (v == null || v === '' || typeof v === 'boolean') return NaN;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : NaN;
+}
+
 const ModelLib = {
+  pricingNum,
+
+  isFree(m) {
+    const row = m || {};
+    return ['prompt', 'completion', 'request'].every((k) => pricingNum(row[k]) === 0);
+  },
+
+  priceLabel(m) {
+    const row = m || {};
+    const p = pricingNum(row.prompt);
+    const c = pricingNum(row.completion);
+    const r = pricingNum(row.request);
+    if (p < 0 || c < 0 || r < 0) return 'variable pricing';
+    if (p === 0 && c === 0) {
+      if (r === 0) return 'free';
+      if (!Number.isFinite(r)) return 'pricing unavailable';
+    }
+    if (!Number.isFinite(p) || !Number.isFinite(c)) return 'pricing unavailable';
+    const fmt = (v) => '$' + (v * 1e6).toFixed(2);
+    return fmt(p) + ' in / ' + fmt(c) + ' out per 1M';
+  },
+
   contentText(content) {
     if (content == null) return '';
     if (typeof content === 'string') return content;
@@ -390,7 +418,7 @@ const ModelLib = {
       if (filter === 'fav') {
         if (favs.indexOf(m.id) < 0) return false;
       } else if (filter === 'free') {
-        if (!(Number(m.prompt || 0) === 0 && Number(m.completion || 0) === 0)) return false;
+        if (!ModelLib.isFree(m)) return false;
       } else if (filter === 'vision') {
         if (!Array.isArray(m.input_modalities) || m.input_modalities.indexOf('image') < 0) return false;
       }
@@ -400,8 +428,11 @@ const ModelLib = {
       String(a.name || a.id || '').localeCompare(String(b.name || b.id || '')) ||
       String(a.id || '').localeCompare(String(b.id || ''));
     if (sort === 'price') {
-      // negative price = variable pricing (e.g. openrouter/auto): sort after all real prices
-      const price = (m) => { const p = Number(m.prompt || 0); return p < 0 ? Infinity : p; };
+      // Missing/NaN and negative (variable) prices sort after all real prices
+      const price = (m) => {
+        const p = pricingNum(m && m.prompt);
+        return Number.isFinite(p) && p >= 0 ? p : Infinity;
+      };
       out.sort((a, b) => {
         const pa = price(a), pb = price(b);
         if (pa === pb) return byName(a, b);
@@ -427,7 +458,16 @@ const dayStr = (ms) => {
   return d.getUTCFullYear() + '-' + p(d.getUTCMonth() + 1) + '-' + p(d.getUTCDate());
 };
 
+function isValidDate(s) {
+  if (typeof s !== 'string' || !DATE_RE.test(s)) return false;
+  const [y, m, d] = s.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+}
+
 const ActivityLib = {
+  isValidDate,
+
   // True when there is no cached fetch or the cache is older than ttlMs.
   needsRefresh(fetchedAt, now, ttlMs) {
     if (fetchedAt == null || !Number.isFinite(Number(fetchedAt))) return true;
@@ -444,12 +484,16 @@ const ActivityLib = {
     const model = String(o.model || '').trim().toLowerCase();
     const valid = (Array.isArray(rows) ? rows : [])
       .map((r) => ({ row: r, date: String((r && r.date) || '').slice(0, 10) }))
-      .filter((x) => x.row && DATE_RE.test(x.date));
-    const zero = { requests: 0, tokens: 0, usage: 0, prompt_tokens: 0, completion_tokens: 0, avg: 0 };
-    if (!valid.length) return { days: [], total: { ...zero }, byModel: [] };
+      .filter((x) => x.row && isValidDate(x.date));
+    const zero = {
+      requests: 0, tokens: 0, usage: 0, prompt_tokens: 0, completion_tokens: 0,
+      reasoning_tokens: 0, cached_tokens: 0, avg: 0,
+    };
+    const total = { ...zero };
+    if (!valid.length) return { days: [], total, byModel: [] };
 
     let todayMs;
-    if (typeof o.today === 'string' && DATE_RE.test(o.today)) {
+    if (typeof o.today === 'string' && isValidDate(o.today)) {
       todayMs = dayMs(o.today);
     } else if (o.today instanceof Date && !isNaN(o.today.getTime())) {
       todayMs = Date.UTC(o.today.getUTCFullYear(), o.today.getUTCMonth(), o.today.getUTCDate());
@@ -461,7 +505,6 @@ const ActivityLib = {
 
     const byDate = new Map();
     const byModelMap = new Map();
-    const total = { requests: 0, tokens: 0, usage: 0, prompt_tokens: 0, completion_tokens: 0, avg: 0 };
     let included = 0;
     for (const { row, date } of valid) {
       const ms = dayMs(date);
@@ -469,12 +512,17 @@ const ActivityLib = {
       if (model && String(row.model || '').toLowerCase().indexOf(model) < 0) continue;
       included++;
       if (!byDate.has(date)) {
-        byDate.set(date, { date, requests: 0, tokens: 0, usage: 0, prompt_tokens: 0, completion_tokens: 0, models: [] });
+        byDate.set(date, {
+          date, requests: 0, tokens: 0, usage: 0, prompt_tokens: 0, completion_tokens: 0,
+          reasoning_tokens: 0, cached_tokens: 0, models: [],
+        });
       }
       const g = byDate.get(date);
       const req = Number(row.requests || 0);
       const prompt = Number(row.prompt_tokens || 0);
       const completion = Number(row.completion_tokens || 0);
+      const reasoning = Number(row.reasoning_tokens || 0);
+      const cached = Number(row.cached_tokens || 0);
       const tok = prompt + completion;
       const usage = Number(row.usage || 0);
       g.requests += req;
@@ -482,20 +530,28 @@ const ActivityLib = {
       g.usage += usage;
       g.prompt_tokens += prompt;
       g.completion_tokens += completion;
+      g.reasoning_tokens += reasoning;
+      g.cached_tokens += cached;
       g.models.push(row);
       const name = String(row.model || '').trim() || '(unknown)';
       if (!byModelMap.has(name)) {
-        byModelMap.set(name, { model: name, requests: 0, tokens: 0, usage: 0 });
+        byModelMap.set(name, {
+          model: name, requests: 0, tokens: 0, usage: 0, reasoning_tokens: 0, cached_tokens: 0,
+        });
       }
       const gm = byModelMap.get(name);
       gm.requests += req;
       gm.tokens += tok;
       gm.usage += usage;
+      gm.reasoning_tokens += reasoning;
+      gm.cached_tokens += cached;
       total.requests += req;
       total.tokens += tok;
       total.usage += usage;
       total.prompt_tokens += prompt;
       total.completion_tokens += completion;
+      total.reasoning_tokens += reasoning;
+      total.cached_tokens += cached;
     }
     total.avg = total.requests > 0 ? total.usage / total.requests : 0;
     const byModel = [...byModelMap.values()].sort(
@@ -505,7 +561,7 @@ const ActivityLib = {
     for (let ms = startMs; ms <= todayMs; ms += DAY_MS) {
       const date = dayStr(ms);
       if (!byDate.has(date)) {
-        byDate.set(date, { date, requests: 0, tokens: 0, usage: 0, prompt_tokens: 0, completion_tokens: 0, models: [] });
+        byDate.set(date, { date, requests: 0, tokens: 0, usage: 0, prompt_tokens: 0, completion_tokens: 0, reasoning_tokens: 0, cached_tokens: 0, models: [] });
       }
     }
     const out = [...byDate.values()].sort((a, b) => b.date.localeCompare(a.date));
@@ -513,6 +569,7 @@ const ActivityLib = {
     return { days: out, total, byModel };
   },
 };
+
 
 const MetaLib = {
   // Pure startup metadata state: models and key_info load independently.
@@ -910,6 +967,45 @@ const ImageLib = {
   },
 };
 
+const FormatLib = {
+  money(v, digits) {
+    if (v == null || v === '') return '—';
+    const n = Number(v);
+    if (!Number.isFinite(n)) return '—';
+    return '$' + n.toFixed(digits == null ? 4 : digits);
+  },
+
+  compactNum(v) {
+    if (v == null || v === '') return '—';
+    const n = Number(v);
+    if (!Number.isFinite(n)) return '—';
+    const a = Math.abs(n);
+    if (a >= 1e6) return (n / 1e6).toFixed(1).replace(/\.0$/, '') + 'M';
+    if (a >= 1e3) return (n / 1e3).toFixed(1).replace(/\.0$/, '') + 'k';
+    return String(Math.round(n));
+  },
+
+  ctxLabel(n) {
+    if (n == null || n === '') return '';
+    const v = Number(n);
+    if (!Number.isFinite(v) || v <= 0) return '';
+    if (v >= 1e6) return (Math.round((v / 1e6) * 10) / 10).toString().replace(/\.0$/, '') + 'M';
+    if (v >= 1000) return Math.round(v / 1000) + 'k';
+    return String(Math.round(v));
+  },
+
+  // Local log timestamp; includes the year when it differs from `now`'s year.
+  logTime(ts, now) {
+    const d = new Date(ts);
+    if (!Number.isFinite(d.getTime())) return '—';
+    const ref = now == null ? new Date() : new Date(now);
+    const sameYear = Number.isFinite(ref.getTime()) && d.getFullYear() === ref.getFullYear();
+    const p = (x) => String(x).padStart(2, '0');
+    const date = p(d.getDate()) + '.' + p(d.getMonth() + 1) + (sameYear ? '' : '.' + d.getFullYear());
+    return date + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+  },
+};
+
 const UtilLib = {
   // True when the scroll container is within `threshold` px of its bottom.
   nearBottom(scrollTop, clientHeight, scrollHeight, threshold) {
@@ -960,6 +1056,7 @@ globalThis.RateLib = RateLib;
 globalThis.UtilLib = UtilLib;
 globalThis.ChatLib = ChatLib;
 globalThis.ImageLib = ImageLib;
+globalThis.FormatLib = FormatLib;
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, A11yLib, ChatLib, StreamLib, RateLib, UtilLib, ImageLib };
+  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, A11yLib, ChatLib, StreamLib, RateLib, UtilLib, ImageLib, FormatLib };
 }

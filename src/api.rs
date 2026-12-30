@@ -297,7 +297,8 @@ struct ChatRequest {
     model: String,
     messages: Vec<Value>,
     temperature: Option<f64>,
-    max_tokens: Option<u32>,
+    #[serde(alias = "max_tokens")]
+    max_completion_tokens: Option<u32>,
 }
 
 /// POST /api/chat — streams the upstream SSE body through untouched.
@@ -312,7 +313,7 @@ async fn chat(
             return (status, Json(json!({"error": rejection.body_text()}))).into_response();
         }
     };
-    let body = chat_request_body(&req.model, &req.messages, req.temperature, req.max_tokens);
+    let body = chat_request_body(&req.model, &req.messages, req.temperature, req.max_completion_tokens);
     let resp = match tokio::time::timeout(
         crate::STREAM_HANDSHAKE_TIMEOUT,
         st.stream_client
@@ -357,6 +358,7 @@ async fn chat(
         .get(header::RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| HeaderValue::from_str(v).ok());
+    let gen_id = resp.headers().get("x-generation-id").cloned();
     let mut out = Response::new(Body::from_stream(resp.bytes_stream()));
     *out.status_mut() = status;
     out.headers_mut().insert(
@@ -366,6 +368,9 @@ async fn chat(
     );
     if let Some(ra) = retry_after {
         out.headers_mut().insert(header::RETRY_AFTER, ra);
+    }
+    if let Some(gen_id) = gen_id {
+        out.headers_mut().insert("x-generation-id", gen_id);
     }
     out
 }

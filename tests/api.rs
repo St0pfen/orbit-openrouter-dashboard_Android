@@ -33,14 +33,14 @@ async fn mock_models(State(()): State<()>, h: HeaderMap) -> Response {
         {
             "id": "m/one", "name": "Model One", "description": "desc",
             "context_length": 128000,
-            "pricing": {"prompt": "0.000001", "completion": "0.000002", "image": "0"},
+            "pricing": {"prompt": "0.000001", "completion": "0.000002", "request": "0", "image": "0"},
             "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["text"]},
             "top_provider": {"context_length": 128000}
         },
         {
             "id": "m/two", "name": "Model Two", "description": "desc2",
             "context_length": 32000,
-            "pricing": {"prompt": "0", "completion": "0"},
+            "pricing": {"prompt": "0", "completion": "0", "request": "0"},
             "architecture": {"input_modalities": ["text"]}
         }
     ]}))
@@ -55,7 +55,9 @@ async fn mock_key(State(()): State<()>, h: HeaderMap) -> Response {
         "label": "secret-label", "usage": 1.5, "usage_daily": 0.25, "usage_weekly": 0.75, "usage_monthly": 1.5,
         "limit": 10.0, "limit_remaining": 8.5, "is_management_key": false, "is_provisioning_key": false,
         "limit_reset": "monthly", "expires_at": "2027-01-01T00:00:00Z", "is_free_tier": false,
-        "include_byok_in_limit": true, "byok_usage": 0.42, "rate_limit": {}
+        "include_byok_in_limit": true, "byok_usage": 0.42,
+        "byok_usage_daily": 0.02, "byok_usage_weekly": 0.1, "byok_usage_monthly": 0.3,
+        "rate_limit": {}
     }}))
     .into_response()
 }
@@ -74,6 +76,13 @@ async fn mock_chat(State(()): State<()>, h: HeaderMap, Json(body): Json<Value>) 
             Json(json!({"error": {"message": "missing stream_options.include_usage"}})),
         )
             .into_response();
+    }
+    if body["model"] == "check-max" {
+        return Json(json!({
+            "max_completion_tokens": body["max_completion_tokens"],
+            "max_tokens": body["max_tokens"]
+        }))
+        .into_response();
     }
     if body["model"] == "bad" {
         return (
@@ -265,16 +274,17 @@ async fn models_returns_trimmed_list() {
     keys.sort();
     assert_eq!(
         keys,
-        vec!["completion", "context_length", "id", "input_modalities", "name", "prompt"]
+        vec!["completion", "context_length", "id", "input_modalities", "name", "prompt", "request"]
     );
     assert_eq!(
         models[0],
         json!({
             "id": "m/one", "name": "Model One", "context_length": 128000,
-            "prompt": 0.000001, "completion": 0.000002, "input_modalities": ["text", "image"]
+            "prompt": 0.000001, "completion": 0.000002, "request": 0.0, "input_modalities": ["text", "image"]
         })
     );
     assert_eq!(models[1]["prompt"], json!(0.0));
+    assert_eq!(models[1]["request"], json!(0.0));
 }
 
 #[tokio::test]
@@ -294,7 +304,8 @@ async fn key_returns_trimmed_credit_info() {
             "limit": 10.0, "limit_remaining": 8.5, "label": "secret-label",
             "is_management_key": false, "is_provisioning_key": false, "limit_reset": "monthly",
             "expires_at": "2027-01-01T00:00:00Z", "is_free_tier": false,
-            "include_byok_in_limit": true, "byok_usage": 0.42
+            "include_byok_in_limit": true, "byok_usage": 0.42,
+            "byok_usage_daily": 0.02, "byok_usage_weekly": 0.1, "byok_usage_monthly": 0.3
         })
     );
 }
@@ -321,6 +332,34 @@ async fn chat_streams_upstream_bytes_unchanged() {
         out.extend_from_slice(&frame.unwrap().into_data().unwrap());
     }
     assert_eq!(String::from_utf8(out).unwrap(), SSE);
+}
+
+#[tokio::test]
+async fn chat_uses_max_completion_tokens_with_legacy_alias() {
+    let app = test_app().await;
+    for field in ["max_tokens", "max_completion_tokens"] {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/chat")
+            .header("x-access-token", TOKEN)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "model": "check-max",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    field: 42
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{field}");
+        assert_eq!(
+            body_json(resp).await,
+            json!({"max_completion_tokens": 42, "max_tokens": null}),
+            "{field}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -434,12 +473,13 @@ async fn activity_with_management_key_returns_trimmed_rows() {
                 "date": "2026-12-28 00:00:00", "model": "deepseek/deepseek-v4.1-flash-1214",
                 "provider_name": "deepseek", "requests": 30, "prompt_tokens": 2089905,
                 "completion_tokens": 7115, "reasoning_tokens": 2765, "cached_tokens": 2023360,
-                "usage": 0.009724
+                "usage": 0.009724, "byok_usage_inference": 0
             },
             {
                 "date": "2026-12-27", "model": "m/two", "provider_name": "Provider Two",
                 "requests": 1, "prompt_tokens": 7, "completion_tokens": 2,
-                "reasoning_tokens": 0, "cached_tokens": 0, "usage": 0.002
+                "reasoning_tokens": 0, "cached_tokens": 0, "usage": 0.002,
+                "byok_usage_inference": null
             }
         ])
     );

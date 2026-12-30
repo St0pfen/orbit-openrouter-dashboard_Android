@@ -3,18 +3,22 @@ use serde_json::{json, Value};
 #[derive(Debug, PartialEq)]
 pub enum SseEvent {
     Delta { content: String, reasoning: String, id: String },
-    Finish { finish_reason: String, usage: Value },
+    Finish { finish_reason: String, usage: Value, id: String },
     Done,
     Error(String),
     Ignore,
 }
 
-fn price(model: &Value, key: &str) -> f64 {
-    model["pricing"][key]
+fn price(model: &Value, key: &str) -> Value {
+    let raw = model["pricing"][key]
         .as_str()
-        .and_then(|s| s.parse().ok())
-        .or_else(|| model["pricing"][key].as_f64())
-        .unwrap_or(0.0)
+        .and_then(|s| s.parse::<f64>().ok())
+        .or_else(|| model["pricing"][key].as_f64());
+    match raw {
+        Some(n) if n.is_finite() && n == -1.0 => json!(-1.0),
+        Some(n) if n.is_finite() && n >= 0.0 => json!(n),
+        _ => Value::Null,
+    }
 }
 
 /// One upstream model reduced to the fields the phone UI shows.
@@ -31,6 +35,7 @@ pub fn trim_models(v: &Value) -> Vec<Value> {
                         "context_length": m["context_length"],
                         "prompt": price(m, "prompt"),
                         "completion": price(m, "completion"),
+                        "request": price(m, "request"),
                         "input_modalities": m["architecture"]["input_modalities"].as_array().cloned().unwrap_or_default(),
                     })
                 })
@@ -57,6 +62,9 @@ pub fn trim_key(v: &Value) -> Value {
         "is_free_tier": d["is_free_tier"],
         "include_byok_in_limit": d["include_byok_in_limit"],
         "byok_usage": d["byok_usage"],
+        "byok_usage_daily": d["byok_usage_daily"],
+        "byok_usage_weekly": d["byok_usage_weekly"],
+        "byok_usage_monthly": d["byok_usage_monthly"],
     })
 }
 
@@ -92,6 +100,7 @@ pub fn trim_activity(v: &Value) -> Vec<Value> {
                         "completion_tokens": r["completion_tokens"],
                         "reasoning_tokens": r["reasoning_tokens"],
                         "cached_tokens": r["cached_tokens"],
+                        "byok_usage_inference": r["byok_usage_inference"],
                         "usage": r["usage"],
                     })
                 })
@@ -103,6 +112,11 @@ pub fn trim_activity(v: &Value) -> Vec<Value> {
 /// Generation detail from GET /generation?id=.
 pub fn trim_generation(v: &Value) -> Value {
     let d = &v["data"];
+    let reasoning = if !d["tokens_reasoning"].is_null() {
+        d["tokens_reasoning"].clone()
+    } else {
+        d["native_tokens_reasoning"].clone()
+    };
     json!({
         "id": d["id"],
         "model": d["model"],
@@ -113,7 +127,7 @@ pub fn trim_generation(v: &Value) -> Value {
         "finish_reason": d["finish_reason"],
         "tokens_prompt": d["tokens_prompt"],
         "tokens_completion": d["tokens_completion"],
-        "tokens_reasoning": d["tokens_reasoning"],
+        "tokens_reasoning": reasoning,
         "usage": d["usage"],
         "streamed": d["streamed"],
         "cancelled": d["cancelled"],
@@ -154,11 +168,12 @@ pub fn parse_event(line: &str) -> Vec<SseEvent> {
     if let Some(reason) = choice["finish_reason"].as_str() {
         let mut events = Vec::new();
         if !content.is_empty() || !reasoning.is_empty() {
-            events.push(SseEvent::Delta { content, reasoning, id });
+            events.push(SseEvent::Delta { content, reasoning, id: id.clone() });
         }
         events.push(SseEvent::Finish {
             finish_reason: reason.to_string(),
             usage: v["usage"].clone(),
+            id: id.clone(),
         });
         return events;
     }
@@ -174,7 +189,7 @@ pub fn chat_request_body(
     model: &str,
     messages: &[Value],
     temperature: Option<f64>,
-    max_tokens: Option<u32>,
+    max_completion_tokens: Option<u32>,
 ) -> Value {
     let mut body = json!({
         "model": model,
@@ -185,8 +200,8 @@ pub fn chat_request_body(
     if let Some(t) = temperature {
         body["temperature"] = json!(t);
     }
-    if let Some(m) = max_tokens {
-        body["max_tokens"] = json!(m);
+    if let Some(m) = max_completion_tokens {
+        body["max_completion_tokens"] = json!(m);
     }
     body
 }
@@ -202,14 +217,14 @@ mod tests {
             {
                 "id": "m/one", "name": "Model One", "description": "desc",
                 "context_length": 128000,
-                "pricing": {"prompt": "0.000001", "completion": "0.000002", "image": "0"},
+                "pricing": {"prompt": "0.000001", "completion": "0.000002", "request": "0", "image": "0"},
                 "architecture": {"input_modalities": ["text", "image"]},
                 "top_provider": {"context_length": 128000}
             },
             {
                 "id": "m/two", "name": "Model Two", "description": "desc2",
                 "context_length": 32000,
-                "pricing": {"prompt": "0", "completion": "0"},
+                "pricing": {"prompt": "0", "completion": "0", "request": "0"},
                 "architecture": {"input_modalities": ["text"]}
             }
         ]});
@@ -218,11 +233,11 @@ mod tests {
             vec![
                 json!({
                     "id": "m/one", "name": "Model One", "context_length": 128000,
-                    "prompt": 0.000001, "completion": 0.000002, "input_modalities": ["text", "image"]
+                    "prompt": 0.000001, "completion": 0.000002, "request": 0.0, "input_modalities": ["text", "image"]
                 }),
                 json!({
                     "id": "m/two", "name": "Model Two", "context_length": 32000,
-                    "prompt": 0.0, "completion": 0.0, "input_modalities": ["text"]
+                    "prompt": 0.0, "completion": 0.0, "request": 0.0, "input_modalities": ["text"]
                 })
             ]
         );
@@ -235,7 +250,9 @@ mod tests {
             "usage_monthly": 1.5, "limit": 10.0, "limit_remaining": 8.5,
             "is_management_key": false, "is_provisioning_key": false, "limit_reset": "monthly",
             "expires_at": "2027-01-01T00:00:00Z", "is_free_tier": false,
-            "include_byok_in_limit": true, "byok_usage": 0.42, "extra": "ignored"
+            "include_byok_in_limit": true, "byok_usage": 0.42,
+            "byok_usage_daily": 0.02, "byok_usage_weekly": 0.1, "byok_usage_monthly": 0.3,
+            "extra": "ignored"
         }});
         assert_eq!(
             trim_key(&upstream),
@@ -244,7 +261,8 @@ mod tests {
                 "limit": 10.0, "limit_remaining": 8.5,
                 "label": "secret-label", "is_management_key": false, "is_provisioning_key": false,
                 "limit_reset": "monthly", "expires_at": "2027-01-01T00:00:00Z",
-                "is_free_tier": false, "include_byok_in_limit": true, "byok_usage": 0.42
+                "is_free_tier": false, "include_byok_in_limit": true, "byok_usage": 0.42,
+                "byok_usage_daily": 0.02, "byok_usage_weekly": 0.1, "byok_usage_monthly": 0.3
             })
         );
     }
@@ -290,12 +308,14 @@ mod tests {
                 json!({
                     "date": "2026-12-28", "model": "m/one", "provider_name": "Provider One",
                     "requests": 2, "prompt_tokens": 10, "completion_tokens": 5,
-                    "reasoning_tokens": 1, "cached_tokens": 3, "usage": 0.01
+                    "reasoning_tokens": 1, "cached_tokens": 3, "usage": 0.01,
+                    "byok_usage_inference": 0
                 }),
                 json!({
                     "date": "2026-12-27", "model": "m/two", "provider_name": "Provider Two",
                     "requests": 1, "prompt_tokens": 7, "completion_tokens": 2,
-                    "reasoning_tokens": 0, "cached_tokens": 0, "usage": 0.002
+                    "reasoning_tokens": 0, "cached_tokens": 0, "usage": 0.002,
+                    "byok_usage_inference": null
                 })
             ]
         );
@@ -339,11 +359,12 @@ mod tests {
         );
         assert_eq!(
             parse_event(
-                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7,\"cost\":0.0001}}"
+                "data: {\"id\":\"gen-9\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7,\"cost\":0.0001}}"
             ),
             vec![SseEvent::Finish {
                 finish_reason: "stop".into(),
-                usage: json!({"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7, "cost": 0.0001})
+                usage: json!({"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7, "cost": 0.0001}),
+                id: "gen-9".into()
             }]
         );
         assert_eq!(parse_event("data: [DONE]"), vec![SseEvent::Done]);
@@ -369,7 +390,8 @@ mod tests {
                 },
                 SseEvent::Finish {
                     finish_reason: "stop".into(),
-                    usage: json!({"total_tokens": 7})
+                    usage: json!({"total_tokens": 7}),
+                    id: "gen-1".into()
                 }
             ]
         );
@@ -390,8 +412,41 @@ mod tests {
         );
         let opts = chat_request_body("m/one", &msgs, Some(0.5), Some(64));
         assert_eq!(opts["temperature"], json!(0.5));
-        assert_eq!(opts["max_tokens"], json!(64));
+        assert_eq!(opts["max_completion_tokens"], json!(64));
         assert_eq!(opts["stream_options"]["include_usage"], json!(true));
+    }
+
+    #[test]
+    fn generation_falls_back_to_native_reasoning_tokens() {
+        let upstream = json!({"data": {
+            "id": "gen-nat", "tokens_prompt": 10, "tokens_completion": 5,
+            "native_tokens_reasoning": 7
+        }});
+        assert_eq!(trim_generation(&upstream)["tokens_reasoning"], json!(7));
+        let both = json!({"data": {
+            "id": "gen-both", "tokens_reasoning": 2, "native_tokens_reasoning": 7
+        }});
+        assert_eq!(trim_generation(&both)["tokens_reasoning"], json!(2));
+    }
+
+    #[test]
+    fn price_distinguishes_missing_and_variable_pricing() {
+        let upstream = json!({"data": [
+            {"id": "missing", "name": "Missing"},
+            {"id": "bad", "name": "Bad", "pricing": {"prompt": "abc", "completion": null}},
+            {"id": "var", "name": "Var", "pricing": {"prompt": "-1", "completion": "-1", "request": "-1"}},
+            {"id": "free", "name": "Free", "pricing": {"prompt": "0", "completion": "0", "request": "0"}}
+        ]});
+        let out = trim_models(&upstream);
+        assert_eq!(out[0]["prompt"], Value::Null);
+        assert_eq!(out[0]["completion"], Value::Null);
+        assert_eq!(out[0]["request"], Value::Null);
+        assert_eq!(out[1]["prompt"], Value::Null);
+        assert_eq!(out[1]["completion"], Value::Null);
+        assert_eq!(out[2]["prompt"], json!(-1.0));
+        assert_eq!(out[2]["request"], json!(-1.0));
+        assert_eq!(out[3]["prompt"], json!(0.0));
+        assert_eq!(out[3]["request"], json!(0.0));
     }
 
     #[test]
