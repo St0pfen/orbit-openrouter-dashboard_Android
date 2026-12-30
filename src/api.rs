@@ -1,3 +1,4 @@
+use crate::http_error::format_http_error;
 use crate::openrouter::{
     chat_request_body, trim_activity, trim_credits, trim_generation, trim_key, trim_models,
 };
@@ -144,7 +145,16 @@ fn upstream_too_large() -> Response {
 
 /// Normalizes an upstream error body: valid JSON objects pass through, anything
 /// else (HTML/text/empty) becomes `{"error": ...}` with application/json.
-fn upstream_error(status: StatusCode, bytes: &[u8]) -> Response {
+fn upstream_error(status: StatusCode, retry_after: Option<String>, bytes: &[u8]) -> Response {
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        let text = String::from_utf8_lossy(bytes);
+        let msg = format_http_error(status.as_u16(), retry_after.as_deref(), &text);
+        let mut res = (status, Json(json!({ "error": msg }))).into_response();
+        if let Some(ra) = retry_after.and_then(|v| HeaderValue::from_str(&v).ok()) {
+            res.headers_mut().insert(header::RETRY_AFTER, ra);
+        }
+        return res;
+    }
     if let Ok(v) = serde_json::from_slice::<Value>(bytes) {
         if v.is_object() {
             return (status, Json(v)).into_response();
@@ -198,9 +208,14 @@ async fn upstream_json(st: &AppState, path: &str, key: &str) -> Result<Value, Re
         Err(e) => return Err(upstream_failed(e)),
     };
     let status = passthrough_status(resp.status().as_u16());
+    let retry_after = resp
+        .headers()
+        .get(header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     let bytes = read_limited(resp, MAX_JSON_GET_BYTES).await?;
     if !status.is_success() {
-        return Err(upstream_error(status, &bytes));
+        return Err(upstream_error(status, retry_after, &bytes));
     }
     serde_json::from_slice::<Value>(&bytes).map_err(|_| {
         (StatusCode::BAD_GATEWAY, Json(json!({"error": "invalid upstream response"}))).into_response()
@@ -218,10 +233,18 @@ fn encode_query(v: &str) -> String {
         .collect()
 }
 
-/// GET /api/credits — account credits, trimmed (inference key is enough).
+/// GET /api/credits — prefer the management key when configured; a plain
+/// inference key that gets 403 is told clearly that credits need an admin key.
 async fn credits(State(st): State<AppState>) -> Response {
-    match upstream_json(&st, "/credits", &st.api_key).await {
+    let using_mgmt = st.management_key.is_some();
+    let key = st.management_key.as_deref().unwrap_or(&st.api_key);
+    match upstream_json(&st, "/credits", key).await {
         Ok(v) => Json(trim_credits(&v)).into_response(),
+        Err(r) if !using_mgmt && r.status() == StatusCode::FORBIDDEN => (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "credits require admin/management key"})),
+        )
+            .into_response(),
         Err(r) => r,
     }
 }
@@ -312,11 +335,16 @@ async fn chat(
     };
     let status = passthrough_status(resp.status().as_u16());
     if !status.is_success() {
+        let retry_after = resp
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         let bytes = match read_limited(resp, MAX_JSON_GET_BYTES).await {
             Ok(b) => b,
             Err(r) => return r,
         };
-        return upstream_error(status, &bytes);
+        return upstream_error(status, retry_after, &bytes);
     }
     let content_type = resp
         .headers()
@@ -324,6 +352,11 @@ async fn chat(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("text/event-stream")
         .to_string();
+    let retry_after = resp
+        .headers()
+        .get(header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| HeaderValue::from_str(v).ok());
     let mut out = Response::new(Body::from_stream(resp.bytes_stream()));
     *out.status_mut() = status;
     out.headers_mut().insert(
@@ -331,6 +364,9 @@ async fn chat(
         HeaderValue::from_str(&content_type)
             .unwrap_or(HeaderValue::from_static("text/event-stream")),
     );
+    if let Some(ra) = retry_after {
+        out.headers_mut().insert(header::RETRY_AFTER, ra);
+    }
     out
 }
 

@@ -110,6 +110,31 @@ async fn mock_credits(State(()): State<()>, h: HeaderMap) -> Response {
         )
             .into_response();
     }
+    match auth {
+        Some("Bearer rl-key") => {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [
+                    (header::CONTENT_TYPE, "application/json"),
+                    (header::RETRY_AFTER, "3"),
+                ],
+                r#"{"error":{"message":"Rate limit exceeded"}}"#,
+            )
+                .into_response();
+        }
+        Some("Bearer forbidden-key") => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({"error": {"message": "Only management keys can access credits"}})),
+            )
+                .into_response();
+        }
+        Some("Bearer mgmt-test-key") => {
+            return Json(json!({"data": {"total_credits": 100.0, "total_usage": 25.0}}))
+                .into_response();
+        }
+        _ => {}
+    }
     if !authorized(&h) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
@@ -329,6 +354,54 @@ async fn credits_returns_trimmed_credits() {
     let resp = app.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(body_json(resp).await, json!({"total_credits": 70.0, "total_usage": 48.42}));
+}
+
+#[tokio::test]
+async fn credits_prefers_management_key_when_stored() {
+    let app = test_app_with_mgmt().await;
+    let req = Request::builder()
+        .uri("/api/credits")
+        .header("x-access-token", TOKEN)
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_json(resp).await, json!({"total_credits": 100.0, "total_usage": 25.0}));
+}
+
+#[tokio::test]
+async fn credits_inference_key_403_gets_clear_message() {
+    let base = spawn_mock().await;
+    let app = app(AppState::new("forbidden-key", base, TOKEN));
+    let req = Request::builder()
+        .uri("/api/credits")
+        .header("x-access-token", TOKEN)
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        body_json(resp).await,
+        json!({"error": "credits require admin/management key"})
+    );
+}
+
+#[tokio::test]
+async fn upstream_429_includes_retry_after_message_and_header() {
+    let base = spawn_mock().await;
+    let app = app(AppState::new("rl-key", base, TOKEN));
+    let req = Request::builder()
+        .uri("/api/credits")
+        .header("x-access-token", TOKEN)
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(resp.headers()[header::RETRY_AFTER], "3");
+    let v = body_json(resp).await;
+    let msg = v["error"].as_str().expect("error string");
+    assert!(msg.contains("Rate limit exceeded"), "{msg}");
+    assert!(msg.contains("retry after 3s"), "{msg}");
 }
 
 #[tokio::test]

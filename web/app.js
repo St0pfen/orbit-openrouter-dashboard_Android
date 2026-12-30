@@ -10,6 +10,8 @@ let curId = localStorage.getItem(CUR_KEY), model = localStorage.getItem(MODEL_KE
 let abort = null, streaming = false, afterToken = null, sheetMode = '';
 let keyStored = !!token, backGuard = false, ignorePop = false;
 let streamSeq = 0, activeStream = 0, cancelStream = null, activeLog = null;
+let keyFetchedAt = 0, keyRetryAt = 0, keyAttempt = 0, keyInFlight = null;
+const KEY_TTL_MS = 30000;
 let activityDays = 30, activityModel = '', lastActivityRows = null, activityFetchedAt = null;
 let meta = MetaLib.initialMeta(typeof navigator === 'undefined' ? true : navigator.onLine !== false);
 const TAURI = !!(window.__TAURI__ && window.__TAURI__.core);
@@ -188,9 +190,16 @@ function setCreditChip() {
   if (meta.keyStatus === 'ready' && meta.key) { renderCredit(meta.key); return; }
   if (meta.keyStatus === 'error' && meta.keyError) {
     const err = meta.keyError;
-    chip.textContent = err.kind === 'offline' ? '— offline' : '—';
+    const rateLimited = err.kind === 'rate_limit' || Number(err.status) === 429;
+    let label = '—';
+    if (err.kind === 'offline') label = '— offline';
+    else if (rateLimited) {
+      const wait = err.retryAfterMs != null ? Math.max(1, Math.ceil(Number(err.retryAfterMs) / 1000)) : null;
+      label = wait ? '— retry ' + wait + 's' : '— rate limited';
+    }
+    chip.textContent = label;
     chip.title = (err.message || 'Key info unavailable') + ' — tap to retry';
-    chip.onclick = () => { refreshKey(); };
+    chip.onclick = () => { refreshKey({ force: true }); };
     chip.hidden = false;
     return;
   }
@@ -207,20 +216,50 @@ function syncModelsUi() {
 function isAuthError(e) {
   return MetaLib.isAuthError(e);
 }
-async function refreshKey() {
-  let k;
-  try {
-    if (TAURI) k = await invoke('key_info');
-    else k = await fetchJson('/api/key');
-  } catch (e) {
-    const err = MetaLib.classifyError(e, meta.online);
-    meta = MetaLib.reduceMeta(meta, { type: 'key-error', error: err });
+async function refreshKey(opts) {
+  const force = !!(opts && opts.force);
+  const now = Date.now();
+  if (keyInFlight) return keyInFlight;
+  // Throttle: reuse a fresh key response (e.g. after every chat) and stay quiet
+  // during an active rate-limit backoff window unless the user taps retry.
+  if (!force && meta.keyStatus === 'ready' && RateLib.isFresh(keyFetchedAt, now, KEY_TTL_MS)) return;
+  if (!force && RateLib.isCoolingDown(keyRetryAt, now)) return;
+  if (force) keyRetryAt = 0;
+  keyInFlight = (async () => {
+    let k;
+    try {
+      if (TAURI) k = await invoke('key_info');
+      else k = await fetchJson('/api/key');
+    } catch (e) {
+      let err = MetaLib.classifyError(e, meta.online);
+      if (err.kind === 'rate_limit') {
+        const ra = err.retryAfterMs != null
+          ? err.retryAfterMs
+          : RateLib.parseRetryAfterMessage(err.message || '');
+        const delay = RateLib.retryDelayMs(keyAttempt, ra);
+        keyRetryAt = Date.now() + delay;
+        keyAttempt += 1;
+        err = { ...err, retryAfterMs: delay };
+      } else if (err.kind !== 'auth') {
+        keyRetryAt = Date.now() + RateLib.backoffDelay(keyAttempt, { baseMs: 2000, maxMs: 30000 });
+        keyAttempt += 1;
+      }
+      meta = MetaLib.reduceMeta(meta, { type: 'key-error', error: err });
+      syncHeader();
+      if (err.kind === 'auth') showToken(loadMeta);
+      return;
+    }
+    keyFetchedAt = Date.now();
+    keyAttempt = 0;
+    keyRetryAt = 0;
+    meta = MetaLib.reduceMeta(meta, { type: 'key-ok', key: k });
     syncHeader();
-    if (err.kind === 'auth') showToken(loadMeta);
-    return;
+  })();
+  try {
+    return await keyInFlight;
+  } finally {
+    keyInFlight = null;
   }
-  meta = MetaLib.reduceMeta(meta, { type: 'key-ok', key: k });
-  syncHeader();
 }
 async function loadMeta() {
   meta = MetaLib.reduceMeta(meta, { type: 'models-start' });
@@ -487,6 +526,9 @@ async function fetchJson(path) {
     } catch {}
     const err = new Error(msg);
     err.status = r.status;
+    const ra = r.headers && r.headers.get ? r.headers.get('Retry-After') : null;
+    const retryAfterMs = RateLib.parseRetryAfter(ra, Date.now());
+    if (retryAfterMs != null) err.retryAfterMs = retryAfterMs;
     throw err;
   }
   return r.json();
@@ -545,7 +587,9 @@ async function renderCredits(body) {
   } catch (e) {
     if (sheetMode !== 'credits') return;
     body.innerHTML = '';
-    body.append(errNote(String((e && e.message) || e)));
+    const status = Number(e && e.status);
+    const msg = status === 403 ? 'credits require admin/management key' : String((e && e.message) || e);
+    body.append(errNote(msg));
   }
 }
 

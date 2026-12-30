@@ -2,6 +2,7 @@ use axum::Router;
 use std::time::Duration;
 
 pub mod api;
+pub mod http_error;
 pub mod openrouter;
 
 /// Total timeout for JSON API requests (models, key, credits, activity, generation).

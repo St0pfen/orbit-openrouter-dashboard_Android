@@ -6,7 +6,7 @@ import path from 'node:path';
 
 const require = createRequire(import.meta.url);
 const here = path.dirname(fileURLToPath(import.meta.url));
-const { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, A11yLib, ChatLib, StreamLib, UtilLib } = require(path.join(here, '..', 'web', 'lib.js'));
+const { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, A11yLib, ChatLib, StreamLib, RateLib, UtilLib } = require(path.join(here, '..', 'web', 'lib.js'));
 
 // ---- MDLib.parse ----
 
@@ -838,4 +838,90 @@ test('restoreDraft: keeps images the user attached meanwhile', () => {
 test('restoreDraft: tolerates missing fields', () => {
   assert.deepEqual(StreamLib.restoreDraft(null, null), { text: '', images: [] });
   assert.deepEqual(StreamLib.restoreDraft({ text: 't' }, { text: 'x' }), { text: 't', images: [] });
+});
+
+// ---- RateLib: Retry-After parsing, backoff, TTL cache ----
+
+test('parseRetryAfter: parses seconds into milliseconds', () => {
+  assert.equal(RateLib.parseRetryAfter('5'), 5000);
+  assert.equal(RateLib.parseRetryAfter(' 12 '), 12000);
+  assert.equal(RateLib.parseRetryAfter('0'), 0);
+  assert.equal(RateLib.parseRetryAfter('1.5'), 1500);
+});
+
+test('parseRetryAfter: parses HTTP-date relative to now and clamps past dates to 0', () => {
+  const now = Date.UTC(2026, 11, 30, 12, 0, 0);
+  assert.equal(RateLib.parseRetryAfter('Wed, 30 Dec 2026 12:00:10 GMT', now), 10000);
+  assert.equal(RateLib.parseRetryAfter('Wed, 30 Dec 2026 11:00:00 GMT', now), 0);
+});
+
+test('parseRetryAfter: returns null for missing or invalid values', () => {
+  assert.equal(RateLib.parseRetryAfter(null), null);
+  assert.equal(RateLib.parseRetryAfter(''), null);
+  assert.equal(RateLib.parseRetryAfter('soon'), null);
+  assert.equal(RateLib.parseRetryAfter('-3'), null);
+});
+
+test('parseRetryAfterMessage: extracts seconds from backend error text', () => {
+  assert.equal(RateLib.parseRetryAfterMessage('Rate limited — retry after 7s'), 7000);
+  assert.equal(RateLib.parseRetryAfterMessage('retry after 2.5 s'), 2500);
+  assert.equal(RateLib.parseRetryAfterMessage('HTTP 500'), null);
+  assert.equal(RateLib.parseRetryAfterMessage(null), null);
+});
+
+test('backoffDelay: grows exponentially and applies bounded jitter', () => {
+  assert.equal(RateLib.backoffDelay(0, { rand: () => 0 }), 1000);
+  assert.equal(RateLib.backoffDelay(1, { rand: () => 0 }), 2000);
+  assert.equal(RateLib.backoffDelay(2, { rand: () => 0 }), 4000);
+  assert.equal(RateLib.backoffDelay(0, { rand: () => 1 }), 1250);
+  assert.equal(RateLib.backoffDelay(10, { rand: () => 0, maxMs: 30000 }), 30000);
+  assert.equal(RateLib.backoffDelay(10, { rand: () => 1, maxMs: 30000 }), 30000);
+});
+
+test('backoffDelay: tolerates missing/negative attempts and invalid rand', () => {
+  assert.equal(RateLib.backoffDelay(-2, { rand: () => 0 }), 1000);
+  assert.equal(RateLib.backoffDelay(undefined, { rand: () => NaN }), 1000);
+});
+
+test('retryDelayMs: honors Retry-After over backoff and caps at maxMs', () => {
+  assert.equal(RateLib.retryDelayMs(0, 5000, { rand: () => 0 }), 5000);
+  assert.equal(RateLib.retryDelayMs(3, 0), 0);
+  assert.equal(RateLib.retryDelayMs(0, 999999, { maxMs: 120000 }), 120000);
+});
+
+test('retryDelayMs: falls back to exponential backoff without Retry-After', () => {
+  assert.equal(RateLib.retryDelayMs(0, null, { rand: () => 0 }), 1000);
+  assert.equal(RateLib.retryDelayMs(1, null, { rand: () => 0 }), 2000);
+  assert.equal(RateLib.retryDelayMs(2, undefined, { rand: () => 1 }), 5000);
+});
+
+test('isFresh: true only inside the TTL window', () => {
+  assert.equal(RateLib.isFresh(1000, 1000, 30000), true);
+  assert.equal(RateLib.isFresh(1000, 30999, 30000), true);
+  assert.equal(RateLib.isFresh(1000, 31000, 30000), false);
+  assert.equal(RateLib.isFresh(0, 1000, 30000), false);
+  assert.equal(RateLib.isFresh(5000, 4000, 30000), false);
+  assert.equal(RateLib.isFresh(1000, 2000), true);
+});
+
+test('isCoolingDown: true only before the retry deadline', () => {
+  assert.equal(RateLib.isCoolingDown(5000, 4999), true);
+  assert.equal(RateLib.isCoolingDown(5000, 5000), false);
+  assert.equal(RateLib.isCoolingDown(5000, 6000), false);
+  assert.equal(RateLib.isCoolingDown(0, 1000), false);
+});
+
+test('classifyError: 429 status becomes rate_limit with Retry-After hint', () => {
+  const e = MetaLib.classifyError({ message: 'HTTP 429', status: 429, retryAfterMs: 4000 }, true);
+  assert.equal(e.kind, 'rate_limit');
+  assert.equal(e.status, 429);
+  assert.equal(e.retryAfterMs, 4000);
+  assert.equal(e.retryable, true);
+});
+
+test('classifyError: rate limit text from Tauri errors is recognized', () => {
+  const e = MetaLib.classifyError(new Error('Rate limited — retry after 6s'), true);
+  assert.equal(e.kind, 'rate_limit');
+  assert.equal(e.status, 429);
+  assert.equal(e.retryAfterMs, 6000);
 });
