@@ -1000,6 +1000,49 @@ const OptionsLib = {
     const caret = pos + snip.length;
     return { text, start: caret, end: caret };
   },
+
+  // Body for POST /generation/{id}/feedback; only thumbs up/down are valid.
+  feedbackBody(rating) {
+    if (rating !== 'up' && rating !== 'down') throw new Error('invalid rating');
+    return { rating };
+  },
+
+  // Model id that references an OpenRouter preset as `@preset/<slug>`.
+  presetModel(preset) {
+    const raw = typeof preset === 'string'
+      ? preset
+      : preset && typeof preset === 'object'
+        ? (preset.slug || preset.id || '')
+        : '';
+    const s = String(raw == null ? '' : raw).trim();
+    if (!s) return '';
+    return s.indexOf('@preset/') === 0 ? s : '@preset/' + s.replace(/^\/+/, '');
+  },
+
+  // Read-only normalization of GET /keys for the key management sheet.
+  summarizeKeys(payload) {
+    const rows = Array.isArray(payload)
+      ? payload
+      : payload && Array.isArray(payload.data)
+        ? payload.data
+        : [];
+    const keys = rows
+      .filter((k) => k && typeof k === 'object')
+      .map((k) => ({
+        hash: typeof k.hash === 'string' ? k.hash : '',
+        label: (typeof k.label === 'string' && k.label.trim()) || (typeof k.name === 'string' && k.name.trim()) || 'Untitled',
+        usage: Number.isFinite(Number(k.usage)) && k.usage != null ? Number(k.usage) : 0,
+        limit: k.limit == null ? null : Number(k.limit),
+        limit_remaining: k.limit_remaining == null ? null : Number(k.limit_remaining),
+        disabled: k.disabled === true,
+        expires: k.expires_at || k.expires || null,
+      }));
+    return {
+      total: keys.length,
+      disabled: keys.filter((k) => k.disabled).length,
+      keys,
+    };
+  },
 };
 
 Object.assign(ChatLib, {

@@ -741,6 +741,9 @@ dialog::backdrop {
   font-size: 14px;
 }
 .log-server { padding-bottom: 8px; }
+.log-feedback { display: flex; flex-wrap: wrap; gap: 8px; padding: 4px 10px 8px; }
+.log-feedback .chip:disabled { opacity: 0.6; }
+.log-feedback .chip.active { border-color: var(--accent); background: var(--accent); color: #fff; }
 
 /* ---- dashboard activity + account card ---- */
 .bar {
