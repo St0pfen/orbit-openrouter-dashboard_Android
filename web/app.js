@@ -1,5 +1,5 @@
 const $ = (s) => document.querySelector(s);
-const TOKEN_KEY = 'orm.token', CONV_KEY = 'orm.convs', CUR_KEY = 'orm.cur', MODEL_KEY = 'orm.model', LOG_KEY = 'orm.logs', FAVS_KEY = 'orm.favs';
+const TOKEN_KEY = 'orm.token', CONV_KEY = 'orm.convs', CUR_KEY = 'orm.cur', MODEL_KEY = 'orm.model', LOG_KEY = 'orm.logs', FAVS_KEY = 'orm.favs', WEB_KEY = 'orm.websearch';
 let token = localStorage.getItem(TOKEN_KEY) || '', models = [];
 let convs = StorageLib.safeParseArray(localStorage.getItem(CONV_KEY));
 let logs = StorageLib.safeParseArray(localStorage.getItem(LOG_KEY));
@@ -7,6 +7,7 @@ let favs = StorageLib.safeParseArray(localStorage.getItem(FAVS_KEY));
 let pendingImages = [], pendingGen = 0, imageInflight = 0;
 let modelFilter = 'all', modelSort = 'name';
 let curId = localStorage.getItem(CUR_KEY), model = localStorage.getItem(MODEL_KEY) || '';
+let webSearch = localStorage.getItem(WEB_KEY) === '1';
 let abort = null, streaming = false, afterToken = null, sheetMode = '';
 let keyStored = !!token, backGuard = false, ignorePop = false;
 let streamSeq = 0, activeStream = 0, cancelStream = null, activeLog = null;
@@ -18,7 +19,7 @@ const ACTIVITY_TTL_MS = 5 * 60 * 1000;
 let meta = MetaLib.initialMeta(typeof navigator === 'undefined' ? true : navigator.onLine !== false);
 const TAURI = !!(window.__TAURI__ && window.__TAURI__.core);
 const invoke = TAURI ? window.__TAURI__.core.invoke : null;
-const chatEl = $('#chat'), input = $('#input'), sendBtn = $('#send'), sheet = $('#sheet');
+const chatEl = $('#chat'), input = $('#input'), sendBtn = $('#send'), sheet = $('#sheet'), webBtn = $('#webBtn');
 const hdr = () => ({ 'X-Access-Token': token });
 // Renderer-created links are https-only; always route them through the safe opener
 // (Tauri opener plugin or window.open with noopener) instead of navigating in-app.
@@ -101,8 +102,9 @@ function bubbleEl(m) {
     const det = document.createElement('details');
     det.className = 'reason';
     det.innerHTML = '<summary>Reasoning</summary><div class="reason-text"></div>';
-    const body = div('content'), meta = div('meta');
-    d.append(det, body, meta);
+    const body = div('content'), sources = div('sources'), meta = div('meta');
+    sources.hidden = true;
+    d.append(det, body, sources, meta);
     paint(d, m);
   } else if (m.role === 'user') {
     for (const url of imageUrlsOf(m.content)) {
@@ -127,10 +129,30 @@ function paint(d, m) {
   const body = d.querySelector('.content');
   if (m.streaming) body.textContent = m.content;
   else MDLib.render(body, m.content);
+  const sourcesEl = d.querySelector('.sources');
+  if (sourcesEl) {
+    const sources = ChatLib.extractSources(m.annotations || []);
+    sourcesEl.textContent = '';
+    sourcesEl.hidden = sources.length === 0;
+    if (sources.length) {
+      const title = div('sources-title', 'Sources');
+      sourcesEl.append(title);
+      for (const s of sources) {
+        const a = document.createElement('a');
+        a.href = s.url;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        a.textContent = s.title || s.url;
+        sourcesEl.append(a);
+      }
+    }
+  }
   const u = m.usage || {};
   const parts = [m.model];
   if (u.total_tokens != null) parts.push(u.total_tokens + ' tok');
   if (u.cost != null) parts.push('$' + Number(u.cost).toFixed(4));
+  const toolCost = ChatLib.toolCost(u);
+  if (toolCost != null) parts.push('tools $' + toolCost.toFixed(4));
   d.querySelector('.meta').textContent = parts.filter(Boolean).join(' · ');
 }
 function scrollDown() { chatEl.scrollTop = chatEl.scrollHeight; stick = true; }
@@ -171,9 +193,22 @@ function render() {
 }
 
 // ---- header ----
+function webEnabled() {
+  const m = models.find((x) => x.id === model);
+  return webSearch && ChatLib.modelSupportsTools(m);
+}
+function syncWebToggle() {
+  if (!webBtn) return;
+  const m = models.find((x) => x.id === model);
+  const supported = ChatLib.modelSupportsTools(m);
+  webBtn.disabled = !supported;
+  webBtn.setAttribute('aria-pressed', webEnabled() ? 'true' : 'false');
+  webBtn.title = supported ? 'Web search' : 'Web search is not supported by this model';
+}
 function setModelLabel() {
   const btn = $('#modelBtn');
   if (!btn) return;
+  syncWebToggle();
   if (meta.modelsStatus === 'error' && meta.modelsError) {
     const offline = meta.modelsError.kind === 'offline';
     btn.textContent = (offline ? 'Offline' : 'Models failed') + ' — retry ▾';
@@ -1108,6 +1143,14 @@ async function downscaleImage(file) {
   }
 }
 $('#attachBtn').onclick = () => $('#fileInput').click();
+if (webBtn) {
+  webBtn.onclick = () => {
+    if (webBtn.disabled) return;
+    webSearch = !webSearch;
+    StorageLib.write(localStorage, WEB_KEY, webSearch ? '1' : '0', () => notice(QUOTA_MSG));
+    syncWebToggle();
+  };
+}
 $('#fileInput').addEventListener('change', async (e) => {
   const files = Array.from(e.target.files || []);
   e.target.value = '';
@@ -1150,6 +1193,12 @@ function applyDelta(msg, node, content, reasoning) {
   if (content) msg.content += content;
   if (reasoning || content) schedulePaint(msg, node);
 }
+function applyAnnotations(msg, node, annotations) {
+  if (!Array.isArray(annotations) || !annotations.length) return;
+  if (!Array.isArray(msg.annotations)) msg.annotations = [];
+  msg.annotations.push(...annotations);
+  schedulePaint(msg, node);
+}
 function applyFinish(msg, node, usage) {
   if (usage) { msg.usage = usage; schedulePaint(msg, node); }
 }
@@ -1186,7 +1235,7 @@ async function send() {
   const payload = c.messages
     .filter((m) => m.role !== 'error')
     .map((m) => ({ role: m.role, content: m.content }));
-  const msg = { role: 'assistant', content: '', reasoning: '', model: reqModel, streaming: true };
+  const msg = { role: 'assistant', content: '', reasoning: '', model: reqModel, annotations: [], streaming: true };
   c.messages.push(msg);
   const node = bubbleEl(msg);
   chatEl.append(node);
@@ -1196,6 +1245,7 @@ async function send() {
   announce('start');
   let failed = false, streamCancelled = false, streamGenId = '';
   const startedAt = Date.now();
+  const tools = ChatLib.toolOptions(webEnabled());
   cancelStream = () => { streamCancelled = true; };
   try {
     save();
@@ -1210,21 +1260,23 @@ async function send() {
         } else if (ev.type === 'finish') {
           if (ev.id) streamGenId = ev.id;
           applyFinish(msg, node, ev.usage);
+        } else if (ev.type === 'annotations') {
+          applyAnnotations(msg, node, ev.annotations);
         }
         else if (ev.type === 'error') streamErr = streamErr || new Error(ev.message || 'stream error');
       };
-      await invoke('chat', { model: reqModel, messages: payload, streamId: activeStream, onEvent: ch });
+      await invoke('chat', { model: reqModel, messages: payload, tools, streamId: activeStream, onEvent: ch });
       if (streamErr) throw streamErr;
     } else {
       const res = await fetch('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...hdr() },
-        body: JSON.stringify({
+        body: JSON.stringify(ChatLib.toolRequestBody({
           model: reqModel,
           messages: payload,
           stream: true,
           stream_options: { include_usage: true },
-        }),
+        }, webEnabled())),
         signal: abort.signal,
       });
       if (res.status === 401) { const err = new Error('unauthorized'); err.unauthorized = true; throw err; }
@@ -1240,6 +1292,7 @@ async function send() {
         if (ev.type === 'error') throw new Error(ev.message || 'stream error');
         if (ev.id) streamGenId = ev.id;
         if (ev.type === 'delta') applyDelta(msg, node, ev.content, ev.reasoning);
+        if (ev.annotations) applyAnnotations(msg, node, ev.annotations);
         if (ev.usage) applyFinish(msg, node, ev.usage);
       };
       for (;;) {

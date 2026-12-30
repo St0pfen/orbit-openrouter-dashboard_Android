@@ -61,6 +61,7 @@ impl CancelToken {
 pub enum StreamEvent {
     Delta { content: String, reasoning: String, id: String },
     Finish { finish_reason: String, usage: Value, id: String },
+    Annotations { annotations: Value },
     Error { message: String },
     Done,
 }
@@ -76,6 +77,7 @@ pub fn map_event(ev: SseEvent) -> Option<StreamEvent> {
         SseEvent::Finish { finish_reason, usage, id } => {
             Some(StreamEvent::Finish { finish_reason, usage, id })
         }
+        SseEvent::Annotations(annotations) => Some(StreamEvent::Annotations { annotations }),
         SseEvent::Error(message) => Some(StreamEvent::Error { message }),
         SseEvent::Done | SseEvent::Ignore => None,
     }

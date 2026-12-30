@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 pub enum SseEvent {
     Delta { content: String, reasoning: String, id: String },
     Finish { finish_reason: String, usage: Value, id: String },
+    Annotations(Value),
     Done,
     Error(String),
     Ignore,
@@ -29,7 +30,7 @@ pub fn trim_models(v: &Value) -> Vec<Value> {
             models
                 .iter()
                 .map(|m| {
-                    json!({
+                    let mut out = json!({
                         "id": m["id"],
                         "name": m["name"],
                         "context_length": m["context_length"],
@@ -37,7 +38,11 @@ pub fn trim_models(v: &Value) -> Vec<Value> {
                         "completion": price(m, "completion"),
                         "request": price(m, "request"),
                         "input_modalities": m["architecture"]["input_modalities"].as_array().cloned().unwrap_or_default(),
-                    })
+                    });
+                    if let Some(params) = m.get("supported_parameters").filter(|v| v.is_array()) {
+                        out["supported_parameters"] = params.clone();
+                    }
+                    out
                 })
                 .collect()
         })
@@ -158,15 +163,19 @@ pub fn parse_event(line: &str) -> Vec<SseEvent> {
             return vec![SseEvent::Error(msg)];
         }
     }
+    let annotations = annotations_of(&v);
     let Some(choice) = v["choices"].get(0) else {
-        return vec![SseEvent::Ignore];
+        return match annotations {
+            Some(a) => vec![SseEvent::Annotations(a)],
+            None => vec![SseEvent::Ignore],
+        };
     };
     let delta = &choice["delta"];
     let content = delta["content"].as_str().unwrap_or("").to_string();
     let reasoning = delta["reasoning"].as_str().unwrap_or("").to_string();
     let id = v["id"].as_str().unwrap_or("").to_string();
+    let mut events = Vec::new();
     if let Some(reason) = choice["finish_reason"].as_str() {
-        let mut events = Vec::new();
         if !content.is_empty() || !reasoning.is_empty() {
             events.push(SseEvent::Delta { content, reasoning, id: id.clone() });
         }
@@ -175,12 +184,41 @@ pub fn parse_event(line: &str) -> Vec<SseEvent> {
             usage: v["usage"].clone(),
             id: id.clone(),
         });
-        return events;
+    } else if !content.is_empty() || !reasoning.is_empty() {
+        events.push(SseEvent::Delta { content, reasoning, id });
     }
-    if content.is_empty() && reasoning.is_empty() {
+    if let Some(a) = annotations {
+        events.push(SseEvent::Annotations(a));
+    }
+    if events.is_empty() {
         return vec![SseEvent::Ignore];
     }
-    vec![SseEvent::Delta { content, reasoning, id }]
+    events
+}
+
+/// Collect url_citation / citations arrays from a stream chunk.
+fn annotations_of(v: &Value) -> Option<Value> {
+    let choice = v["choices"].get(0);
+    let mut found: Vec<Value> = Vec::new();
+    let delta = choice.map(|c| &c["delta"]);
+    let message = choice.map(|c| &c["message"]);
+    for holder in [delta, message, Some(v)].into_iter().flatten() {
+        for key in ["annotations", "citations"] {
+            if let Some(arr) = holder[key].as_array() {
+                found.extend(arr.iter().cloned());
+            }
+        }
+    }
+    if found.is_empty() {
+        None
+    } else {
+        Some(Value::Array(found))
+    }
+}
+
+/// Server tools entry enabling OpenRouter web search.
+pub fn web_search_tools() -> Value {
+    json!([{"type": "openrouter:web_search"}])
 }
 
 /// Build the upstream /chat/completions request body for a streaming chat.
@@ -190,6 +228,7 @@ pub fn chat_request_body(
     messages: &[Value],
     temperature: Option<f64>,
     max_completion_tokens: Option<u32>,
+    tools: Option<Value>,
 ) -> Value {
     let mut body = json!({
         "model": model,
@@ -202,6 +241,9 @@ pub fn chat_request_body(
     }
     if let Some(m) = max_completion_tokens {
         body["max_completion_tokens"] = json!(m);
+    }
+    if let Some(t) = tools.filter(|t| !t.is_null()) {
+        body["tools"] = t;
     }
     body
 }
@@ -400,7 +442,7 @@ mod tests {
     #[test]
     fn chat_body_requests_stream_usage() {
         let msgs = vec![json!({"role": "user", "content": "hi"})];
-        let body = chat_request_body("m/one", &msgs, None, None);
+        let body = chat_request_body("m/one", &msgs, None, None, None);
         assert_eq!(
             body,
             json!({
@@ -410,7 +452,7 @@ mod tests {
                 "stream_options": {"include_usage": true}
             })
         );
-        let opts = chat_request_body("m/one", &msgs, Some(0.5), Some(64));
+        let opts = chat_request_body("m/one", &msgs, Some(0.5), Some(64), None);
         assert_eq!(opts["temperature"], json!(0.5));
         assert_eq!(opts["max_completion_tokens"], json!(64));
         assert_eq!(opts["stream_options"]["include_usage"], json!(true));
@@ -458,6 +500,50 @@ mod tests {
         assert_eq!(
             parse_event("data: {\"error\":{\"message\":\"boom\",\"code\":500}}"),
             vec![SseEvent::Error("boom".into())]
+        );
+    }
+
+    #[test]
+    fn chat_body_adds_web_search_tools_when_requested() {
+        let msgs = vec![json!({"role": "user", "content": "hi"})];
+        let body = chat_request_body("m/one", &msgs, None, None, Some(web_search_tools()));
+        assert_eq!(
+            body["tools"],
+            json!([{"type": "openrouter:web_search"}])
+        );
+        let plain = chat_request_body("m/one", &msgs, None, None, None);
+        assert!(plain.get("tools").is_none());
+        let null_tools = chat_request_body("m/one", &msgs, None, None, Some(Value::Null));
+        assert!(null_tools.get("tools").is_none());
+    }
+
+    #[test]
+    fn trim_models_keeps_supported_parameters_when_upstream_has_them() {
+        let upstream = json!({"data": [
+            {"id": "m/tools", "name": "Tools", "supported_parameters": ["tools", "temperature"]},
+            {"id": "m/plain", "name": "Plain"}
+        ]});
+        let out = trim_models(&upstream);
+        assert_eq!(out[0]["supported_parameters"], json!(["tools", "temperature"]));
+        assert!(out[1].get("supported_parameters").is_none());
+    }
+
+    #[test]
+    fn parses_annotations_from_stream_delta() {
+        let line = "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\",\"annotations\":[{\"type\":\"url_citation\",\"url_citation\":{\"url\":\"https://example.com\",\"title\":\"Example\"}}]}}]}";
+        assert_eq!(
+            parse_event(line),
+            vec![
+                SseEvent::Delta { content: "Hi".into(), reasoning: String::new(), id: String::new() },
+                SseEvent::Annotations(json!([{
+                    "type": "url_citation",
+                    "url_citation": {"url": "https://example.com", "title": "Example"}
+                }]))
+            ]
+        );
+        assert_eq!(
+            parse_event("data: {\"choices\":[],\"annotations\":[{\"url\":\"https://a.test\"}]}"),
+            vec![SseEvent::Annotations(json!([{"url": "https://a.test"}]))]
         );
     }
 }
