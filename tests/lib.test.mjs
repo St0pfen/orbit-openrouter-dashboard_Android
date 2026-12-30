@@ -6,7 +6,7 @@ import path from 'node:path';
 
 const require = createRequire(import.meta.url);
 const here = path.dirname(fileURLToPath(import.meta.url));
-const { MDLib, ModelLib, ActivityLib, LogLib, StorageLib } = require(path.join(here, '..', 'web', 'lib.js'));
+const { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib } = require(path.join(here, '..', 'web', 'lib.js'));
 
 // ---- MDLib.parse ----
 
@@ -425,4 +425,47 @@ test('stripImageData: keepLatest false drops all image parts and handles image-o
 test('stripImageData: tolerates non-array input and conversations without messages', () => {
   assert.deepEqual(StorageLib.stripImageData(null), []);
   assert.deepEqual(StorageLib.stripImageData([{ id: 'x' }]), [{ id: 'x', messages: [] }]);
+});
+
+// ---- SseLib.parseLine ----
+
+test('parseLine: non-data lines are ignored', () => {
+  assert.equal(SseLib.parseLine(''), null);
+  assert.equal(SseLib.parseLine(': keep-alive'), null);
+  assert.equal(SseLib.parseLine('event: ping'), null);
+  assert.equal(SseLib.parseLine('data: '), null);
+});
+
+test('parseLine: [DONE] yields done event', () => {
+  assert.deepEqual(SseLib.parseLine('data: [DONE]'), { type: 'done' });
+});
+
+test('parseLine: delta content, reasoning and id', () => {
+  assert.deepEqual(
+    SseLib.parseLine('data: {"id":"gen-1","choices":[{"delta":{"content":"Hi","reasoning":"hmm"}}]}'),
+    { type: 'delta', id: 'gen-1', content: 'Hi', reasoning: 'hmm' }
+  );
+});
+
+test('parseLine: finish chunk keeps content and usage', () => {
+  assert.deepEqual(
+    SseLib.parseLine('data: {"choices":[{"delta":{"content":"Hi"},"finish_reason":"stop"}],"usage":{"total_tokens":7}}'),
+    { type: 'delta', id: '', content: 'Hi', reasoning: '', finish_reason: 'stop', usage: { total_tokens: 7 } }
+  );
+});
+
+test('parseLine: null error is ignored, real error becomes error event', () => {
+  assert.deepEqual(
+    SseLib.parseLine('data: {"error":null,"choices":[{"delta":{"content":"Hi"}}]}'),
+    { type: 'delta', id: '', content: 'Hi', reasoning: '' }
+  );
+  assert.deepEqual(
+    SseLib.parseLine('data: {"error":{"message":"boom","code":500}}'),
+    { type: 'error', message: 'boom' }
+  );
+});
+
+test('parseLine: invalid or truncated JSON is ignored', () => {
+  assert.equal(SseLib.parseLine('data: {"choices":[{"delta":{"content":"tru'), null);
+  assert.equal(SseLib.parseLine('data: not json'), null);
 });

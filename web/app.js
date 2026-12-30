@@ -806,24 +806,25 @@ async function send() {
       const reader = res.body.getReader();
       const dec = new TextDecoder();
       let buf = '';
+      const handleLine = (line) => {
+        const ev = SseLib.parseLine(line);
+        if (!ev) return;
+        if (ev.type === 'error') throw new Error(ev.message || 'stream error');
+        if (ev.id) streamGenId = ev.id;
+        if (ev.type === 'delta') applyDelta(msg, node, ev.content, ev.reasoning);
+        if (ev.usage) applyFinish(msg, node, ev.usage);
+      };
       for (;;) {
         const { value, done } = await reader.read();
         if (done) break;
         buf += dec.decode(value, { stream: true });
         const lines = buf.split('\n');
         buf = lines.pop();
-        for (const line of lines) {
-          if (!line.startsWith('data:')) continue;
-          const p = line.slice(5).trim();
-          if (!p || p === '[DONE]') continue;
-          let ev;
-          try { ev = JSON.parse(p); } catch { continue; }
-          if (ev.error) throw new Error(ev.error.message || 'stream error');
-          if (ev.id) streamGenId = ev.id;
-          const d = (ev.choices && ev.choices[0] && ev.choices[0].delta) || {};
-          applyDelta(msg, node, d.content, d.reasoning);
-          if (ev.usage) applyFinish(msg, node, ev.usage);
-        }
+        for (const line of lines) handleLine(line);
+      }
+      buf += dec.decode();
+      if (buf) {
+        for (const line of buf.split('\n')) handleLine(line);
       }
     }
   } catch (e) {
