@@ -529,7 +529,7 @@ fn cancel_chat(state: State<AppState>, stream_id: u32) {
 /// Bridge to the Kotlin `ShortcutPlugin` on Android. On other targets the
 /// commands are inert so the web UI can call them unconditionally.
 #[cfg(target_os = "android")]
-struct ShortcutBridge(tauri::plugin::mobile::PluginHandle<tauri::Wry>);
+struct ShortcutBridge(tauri::plugin::PluginHandle<tauri::Wry>);
 
 #[cfg(not(target_os = "android"))]
 struct ShortcutBridge;
