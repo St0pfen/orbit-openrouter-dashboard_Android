@@ -1639,6 +1639,28 @@ globalThis.BudgetLib = BudgetLib;
 globalThis.FreeQuotaLib = FreeQuotaLib;
 globalThis.UsageLib = UsageLib;
 globalThis.EndpointLib = EndpointLib;
+// Native Android integration helpers (shortcuts + quick-settings tile snapshot).
+const NativeLib = {
+  SHORTCUT_TARGETS: ['new_chat', 'activity', 'logs', 'credits'],
+
+  normalizeShortcutTarget(target) {
+    const t = String(target == null ? '' : target).trim();
+    return NativeLib.SHORTCUT_TARGETS.includes(t) ? t : null;
+  },
+
+  // Snapshot sent to the Quick Settings tile: only today's spend from /key.
+  // Returns null when no finite usage_daily is available (tile keeps its last value).
+  tileSnapshot(keyInfo) {
+    if (!keyInfo || typeof keyInfo !== 'object') return null;
+    const raw = keyInfo.usage_daily;
+    if (raw == null || raw === '') return null;
+    const today = Number(raw);
+    if (!Number.isFinite(today) || today < 0) return null;
+    return { today: Math.round(today * 100) / 100 };
+  },
+};
+
+globalThis.NativeLib = NativeLib;
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, A11yLib, ChatLib, OptionsLib, StreamLib, RateLib, UtilLib, ImageLib, FormatLib, BudgetLib, FreeQuotaLib, UsageLib, EndpointLib };
+  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, A11yLib, ChatLib, OptionsLib, StreamLib, RateLib, UtilLib, ImageLib, FormatLib, BudgetLib, FreeQuotaLib, UsageLib, EndpointLib, NativeLib };
 }

@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Static launcher shortcuts. Each intent targets MainActivity with the
+     SHORTCUT action and a "target" extra consumed by OrbitShortcuts.kt. -->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="new_chat"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_new_chat"
+        android:shortcutLongLabel="@string/shortcut_new_chat">
+        <intent
+            android:action="de.st0pfen.openroutermobile.SHORTCUT"
+            android:targetPackage="de.st0pfen.openroutermobile"
+            android:targetClass="de.st0pfen.openroutermobile.MainActivity">
+            <extra android:name="target" android:value="new_chat" />
+        </intent>
+    </shortcut>
+    <shortcut
+        android:shortcutId="activity"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_activity"
+        android:shortcutLongLabel="@string/shortcut_activity">
+        <intent
+            android:action="de.st0pfen.openroutermobile.SHORTCUT"
+            android:targetPackage="de.st0pfen.openroutermobile"
+            android:targetClass="de.st0pfen.openroutermobile.MainActivity">
+            <extra android:name="target" android:value="activity" />
+        </intent>
+    </shortcut>
+    <shortcut
+        android:shortcutId="logs"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_logs"
+        android:shortcutLongLabel="@string/shortcut_logs">
+        <intent
+            android:action="de.st0pfen.openroutermobile.SHORTCUT"
+            android:targetPackage="de.st0pfen.openroutermobile"
+            android:targetClass="de.st0pfen.openroutermobile.MainActivity">
+            <extra android:name="target" android:value="logs" />
+        </intent>
+    </shortcut>
+    <shortcut
+        android:shortcutId="credits"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_credits"
+        android:shortcutLongLabel="@string/shortcut_credits">
+        <intent
+            android:action="de.st0pfen.openroutermobile.SHORTCUT"
+            android:targetPackage="de.st0pfen.openroutermobile"
+            android:targetClass="de.st0pfen.openroutermobile.MainActivity">
+            <extra android:name="target" android:value="credits" />
+        </intent>
+    </shortcut>
+</shortcuts>

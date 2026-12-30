@@ -1,4 +1,9 @@
 <resources>
     <string name="app_name">"Orbit - OpenRouter Dashboard"</string>
     <string name="main_activity_title">"Orbit - OpenRouter Dashboard"</string>
+    <string name="tile_label">Orbit</string>
+    <string name="shortcut_new_chat">New chat</string>
+    <string name="shortcut_activity">Activity</string>
+    <string name="shortcut_logs">Logs</string>
+    <string name="shortcut_credits">Credits</string>
 </resources>

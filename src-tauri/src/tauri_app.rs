@@ -348,6 +348,74 @@ fn cancel_chat(state: State<AppState>, stream_id: u32) {
     }
 }
 
+/// Bridge to the Kotlin `ShortcutPlugin` on Android. On other targets the
+/// commands are inert so the web UI can call them unconditionally.
+#[cfg(target_os = "android")]
+struct ShortcutBridge(tauri::plugin::mobile::PluginHandle<tauri::Wry>);
+
+#[cfg(not(target_os = "android"))]
+struct ShortcutBridge;
+
+#[tauri::command]
+fn get_pending_shortcut(bridge: State<ShortcutBridge>) -> Result<Option<String>, String> {
+    #[cfg(target_os = "android")]
+    {
+        let res: Value = bridge
+            .0
+            .run_mobile_plugin("getPendingShortcut", json!({}))
+            .map_err(|e| e.to_string())?;
+        Ok(res.get("target").and_then(Value::as_str).map(str::to_string))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = &*bridge;
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+fn clear_shortcut(bridge: State<ShortcutBridge>) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        let _: Value = bridge
+            .0
+            .run_mobile_plugin("clearShortcut", json!({}))
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = &*bridge;
+        Ok(())
+    }
+}
+
+#[tauri::command]
+fn update_tile_state(
+    bridge: State<ShortcutBridge>,
+    snapshot_json: String,
+) -> Result<(), String> {
+    let parsed: Value =
+        serde_json::from_str(&snapshot_json).map_err(|_| "invalid tile snapshot".to_string())?;
+    if !parsed.is_object() {
+        return Err("invalid tile snapshot".to_string());
+    }
+    let canonical = parsed.to_string();
+    #[cfg(target_os = "android")]
+    {
+        let _: Value = bridge
+            .0
+            .run_mobile_plugin("updateTileState", json!({ "snapshotJson": canonical }))
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (&*bridge, canonical);
+        Ok(())
+    }
+}
+
 /// Only the bundled app origin may navigate; external links and arbitrary URLs
 /// are blocked (no opener plugin is bundled). `withGlobalTauri` stays enabled
 /// because web/app.js relies on `window.__TAURI__`; strict CSP plus this
@@ -361,15 +429,29 @@ fn is_allowed_navigation(url: &tauri::Url) -> bool {
 }
 
 pub fn run() {
-    tauri::Builder::default()
-        .plugin(
-            tauri::plugin::Builder::<tauri::Wry>::new("navigation-guard")
-                .on_navigation(|_webview, url| is_allowed_navigation(url))
-                .build(),
-        )
+    let builder = tauri::Builder::default().plugin(
+        tauri::plugin::Builder::<tauri::Wry>::new("navigation-guard")
+            .on_navigation(|_webview, url| is_allowed_navigation(url))
+            .build(),
+    );
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(
+        tauri::plugin::Builder::<tauri::Wry>::new("orbit-shortcuts")
+            .setup(|app, api| {
+                let handle = api
+                    .register_android_plugin("de.st0pfen.openroutermobile", "ShortcutPlugin")
+                    .map_err(|e| e.to_string())?;
+                app.manage(ShortcutBridge(handle));
+                Ok(())
+            })
+            .build(),
+    );
+    builder
         .setup(|app| {
             let dir = app.path().app_config_dir()?;
             app.manage(AppState::new(dir.join("key"), dir.join("mgmt_key")));
+            #[cfg(not(target_os = "android"))]
+            app.manage(ShortcutBridge);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -385,7 +467,10 @@ pub fn run() {
             has_mgmt_key,
             save_mgmt_key,
             chat,
-            cancel_chat
+            cancel_chat,
+            get_pending_shortcut,
+            clear_shortcut,
+            update_tile_state
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

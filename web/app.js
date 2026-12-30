@@ -367,6 +367,7 @@ async function refreshKey(opts) {
     meta = MetaLib.reduceMeta(meta, { type: 'key-ok', key: k });
     syncHeader();
     checkBudgetFromKey();
+    pushTileSnapshot(k);
   })();
   try {
     return await keyInFlight;
@@ -399,6 +400,7 @@ async function loadMeta() {
   }
   if (kr.status === 'fulfilled') {
     meta = MetaLib.reduceMeta(meta, { type: 'key-ok', key: kr.value });
+    pushTileSnapshot(kr.value);
   } else {
     const err = MetaLib.classifyError(kr.reason, meta.online);
     meta = MetaLib.reduceMeta(meta, { type: 'key-error', error: err });
@@ -450,6 +452,7 @@ $('#tokenForm').addEventListener('submit', async (e) => {
   afterToken = null;
   syncBackGuard();
   if (retry) retry();
+  checkPendingShortcut();
 });
 
 // ---- model + conversation sheets ----
@@ -1050,6 +1053,7 @@ async function renderCredits(body) {
     } else {
       [c, k] = await Promise.all([fetchJson('/api/credits'), fetchJson('/api/key')]);
     }
+    pushTileSnapshot(k);
     if (sheetMode !== 'credits') return;
     body.innerHTML = '';
     const total = Number(c.total_credits || 0), used = Number(c.total_usage || 0);
@@ -2203,6 +2207,38 @@ input.addEventListener('keydown', (e) => {
   }
 });
 
+// ---- Android shortcuts + Quick Settings tile ----
+async function pushTileSnapshot(k) {
+  if (!TAURI || !invoke) return;
+  const snapshot = NativeLib.tileSnapshot(k);
+  if (!snapshot) return;
+  try { await invoke('update_tile_state', { snapshotJson: JSON.stringify(snapshot) }); } catch (_) {}
+}
+let shortcutCheck = null;
+function checkPendingShortcut() {
+  if (!TAURI || !invoke || !keyStored || shortcutCheck) return Promise.resolve();
+  if (!$('#tokenScreen').hidden) return Promise.resolve();
+  shortcutCheck = (async () => {
+    try {
+      const raw = await invoke('get_pending_shortcut');
+      const target = NativeLib.normalizeShortcutTarget(raw);
+      if (!target) return;
+      if (!$('#tokenScreen').hidden) return;
+      await invoke('clear_shortcut').catch(() => {});
+      if (target === 'new_chat') newChat();
+      else if (target === 'activity') openSheet('Activity', 'activity');
+      else if (target === 'logs') openSheet('Logs', 'logs');
+      else if (target === 'credits') openSheet('Credits', 'credits');
+    } catch (_) {
+    } finally {
+      shortcutCheck = null;
+    }
+  })();
+  return shortcutCheck;
+}
+window.addEventListener('focus', () => { checkPendingShortcut(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) checkPendingShortcut(); });
+
 // ---- init ----
 window.addEventListener('offline', () => {
   meta = MetaLib.reduceMeta(meta, { type: 'online', online: false });
@@ -2220,6 +2256,6 @@ syncHeader();
 applyMode();
 if (TAURI) {
   invoke('has_key').then((has) => {
-    if (has) { keyStored = true; loadMeta(); } else showToken(loadMeta);
+    if (has) { keyStored = true; loadMeta(); checkPendingShortcut(); } else showToken(loadMeta);
   }, () => showToken(loadMeta));
 } else if (token) loadMeta(); else showToken(loadMeta);
