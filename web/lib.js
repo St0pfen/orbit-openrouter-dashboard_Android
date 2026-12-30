@@ -478,6 +478,42 @@ const BackLib = {
   },
 };
 
+const UtilLib = {
+  // True when the scroll container is within `threshold` px of its bottom.
+  nearBottom(scrollTop, clientHeight, scrollHeight, threshold) {
+    const t = Number(threshold);
+    const limit = Number.isFinite(t) ? t : 60;
+    const distance = Number(scrollHeight) - Number(scrollTop) - Number(clientHeight);
+    return distance <= limit;
+  },
+
+  // Debounce wrapper: last call wins after `ms` of quiet; supports .cancel().
+  debounce(fn, ms) {
+    const wait = Math.max(0, Number(ms) || 0);
+    let timer = null;
+    let lastArgs = null;
+    let lastThis = null;
+    function debounced(...args) {
+      lastArgs = args;
+      lastThis = this;
+      if (timer !== null) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        const a = lastArgs;
+        const th = lastThis;
+        lastArgs = lastThis = null;
+        fn.apply(th, a);
+      }, wait);
+    }
+    debounced.cancel = () => {
+      if (timer !== null) clearTimeout(timer);
+      timer = null;
+      lastArgs = lastThis = null;
+    };
+    return debounced;
+  },
+};
+
 globalThis.MDLib = MDLib;
 globalThis.ModelLib = ModelLib;
 globalThis.ActivityLib = ActivityLib;
@@ -486,7 +522,7 @@ globalThis.StorageLib = StorageLib;
 globalThis.SseLib = SseLib;
 globalThis.BackLib = BackLib;
 globalThis.MetaLib = MetaLib;
+globalThis.UtilLib = UtilLib;
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib };
+  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, UtilLib };
 }
-
