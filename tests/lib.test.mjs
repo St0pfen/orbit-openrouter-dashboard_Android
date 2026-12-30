@@ -6,7 +6,7 @@ import path from 'node:path';
 
 const require = createRequire(import.meta.url);
 const here = path.dirname(fileURLToPath(import.meta.url));
-const { A11yLib, ActivityLib, BackLib, BudgetLib, ChatLib, EndpointLib, FormatLib, FreeQuotaLib, ImageLib, LogLib, MDLib, MetaLib, ModelLib, OptionsLib, RateLib, SseLib, StorageLib, StreamLib, UsageLib, UtilLib } = require(path.join(here, '..', 'web', 'lib.js'));
+const { A11yLib, ActivityLib, BackLib, BudgetLib, ChatLib, EndpointLib, FormatLib, FreeQuotaLib, ImageLib, LockLib, LogLib, MDLib, MetaLib, ModelLib, OptionsLib, RateLib, SseLib, StorageLib, StreamLib, UsageLib, UtilLib } = require(path.join(here, '..', 'web', 'lib.js'));
 
 // ---- MDLib.parse ----
 
@@ -2020,4 +2020,48 @@ test('parseLine: delta annotations are surfaced', () => {
   assert.deepEqual(ev.annotations, [
     { type: 'url_citation', url_citation: { url: 'https://example.com', title: 'Example' } },
   ]);
+});
+
+// ---- LockLib ----
+
+function fakeStorage(initial = {}) {
+  const map = new Map(Object.entries(initial));
+  return {
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => map.set(k, String(v)),
+    removeItem: (k) => map.delete(k),
+    dump: () => Object.fromEntries(map),
+  };
+}
+
+test('lock: toggle persists in storage and is off by default', () => {
+  const storage = fakeStorage();
+  assert.equal(LockLib.enabled(storage), false);
+  assert.equal(LockLib.setEnabled(storage, true), true);
+  assert.equal(storage.getItem('orm.lock'), '1');
+  assert.equal(LockLib.enabled(storage), true);
+  assert.equal(LockLib.setEnabled(storage, false), true);
+  assert.equal(storage.getItem('orm.lock'), null);
+  assert.equal(LockLib.enabled(storage), false);
+});
+
+test('lock: only locks on resume after the hidden threshold', () => {
+  assert.equal(LockLib.shouldLockOnResume(true, LockLib.RESUME_MS), true);
+  assert.equal(LockLib.shouldLockOnResume(true, LockLib.RESUME_MS - 1), false);
+  assert.equal(LockLib.shouldLockOnResume(false, 60000), false);
+  assert.equal(LockLib.shouldLockOnResume(true, NaN), false);
+  assert.equal(LockLib.shouldLockOnResume(true, -1), false);
+});
+
+test('lock: biometric plugin detection never throws', () => {
+  assert.equal(LockLib.pluginAvailable(undefined), false);
+  assert.equal(LockLib.pluginAvailable({}), false);
+  assert.equal(LockLib.pluginAvailable({ biometric: {} }), false);
+  assert.equal(LockLib.pluginAvailable({ biometric: { authenticate: () => true } }), true);
+});
+
+test('lock: corrupt storage fails closed to enabled=false without throwing', () => {
+  const bad = { getItem() { throw new Error('denied'); }, setItem() { throw new Error('denied'); }, removeItem() { throw new Error('denied'); } };
+  assert.equal(LockLib.enabled(bad), false);
+  assert.equal(LockLib.setEnabled(bad, true), false);
 });

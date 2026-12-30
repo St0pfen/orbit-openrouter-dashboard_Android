@@ -1492,6 +1492,28 @@ function insertSnippet(text) {
 
 function renderOptions(body) {
   const c = cur();
+  // --- Biometric app lock ---
+  body.append(div('section-title', 'App lock'));
+  const lockRow = document.createElement('label');
+  lockRow.className = 'opt-row snippet-row';
+  const lockText = div('snippet-body');
+  const biometric = LockLib.pluginAvailable(window.__TAURI__);
+  lockText.append(
+    div('opt-label', 'Biometric app lock'),
+    div('snippet-preview', biometric
+      ? 'Ask for biometric authentication on start and after resuming.'
+      : 'Biometric plugin not bundled — setting is stored, unlock is a no-op.'),
+  );
+  const lockToggle = document.createElement('input');
+  lockToggle.type = 'checkbox';
+  lockToggle.checked = LockLib.enabled(localStorage);
+  lockToggle.setAttribute('aria-label', 'Biometric app lock');
+  lockToggle.onchange = () => {
+    if (!LockLib.setEnabled(localStorage, lockToggle.checked)) notice(QUOTA_MSG);
+    if (lockToggle.checked && LockLib.pluginAvailable(window.__TAURI__)) lockNow();
+  };
+  lockRow.append(lockText, lockToggle);
+  body.append(lockRow, div('sheet-note', 'Uses the optional Tauri biometric plugin (window.__TAURI__.biometric).'));
   // --- System prompt profiles ---
   body.append(div('section-title', 'System prompt'));
   const sel = document.createElement('select');
@@ -2203,6 +2225,42 @@ input.addEventListener('keydown', (e) => {
   }
 });
 
+// ---- biometric app lock ----
+let lockHiddenAt = 0, lockBusy = false;
+function showLock() {
+  if (!LockLib.pluginAvailable(window.__TAURI__)) return false;
+  $('#lockOverlay').hidden = false;
+  $('#lockStatus').textContent = '';
+  return true;
+}
+function hideLock() {
+  $('#lockOverlay').hidden = true;
+  $('#lockStatus').textContent = '';
+}
+async function attemptUnlock() {
+  if (lockBusy) return;
+  const plugin = window.__TAURI__ && window.__TAURI__.biometric;
+  if (!LockLib.pluginAvailable(window.__TAURI__)) { hideLock(); return; }
+  lockBusy = true;
+  try {
+    const ok = await plugin.authenticate({ reason: 'Unlock Orbit', cancelTitle: 'Cancel' });
+    if (ok === false) throw new Error('authentication cancelled');
+    hideLock();
+  } catch (e) {
+    $('#lockStatus').textContent = 'Authentication failed or cancelled.';
+  } finally {
+    lockBusy = false;
+  }
+}
+function lockNow() {
+  if (showLock()) attemptUnlock();
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { lockHiddenAt = Date.now(); return; }
+  if (LockLib.shouldLockOnResume(LockLib.enabled(localStorage), Date.now() - lockHiddenAt)) lockNow();
+});
+$('#lockUnlock').onclick = () => attemptUnlock();
+
 // ---- init ----
 window.addEventListener('offline', () => {
   meta = MetaLib.reduceMeta(meta, { type: 'online', online: false });
@@ -2218,6 +2276,7 @@ window.addEventListener('online', () => {
 render();
 syncHeader();
 applyMode();
+if (LockLib.enabled(localStorage)) lockNow();
 if (TAURI) {
   invoke('has_key').then((has) => {
     if (has) { keyStored = true; loadMeta(); } else showToken(loadMeta);

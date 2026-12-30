@@ -74,10 +74,20 @@ On first start Orbit asks for two keys:
 | **API key** (`sk-or-v1-…`) | <https://openrouter.ai/keys> | Chat, credits, header spend |
 | **Management key** | <https://openrouter.ai/settings/management-keys> | Activity view only |
 
-Both are stored only on the phone, in the app-private config directory
-(`…/de.st0pfen.openroutermobile/`, mode 0600). They never leave the device except
-as the `Authorization` header towards `openrouter.ai`. You can change either key
-later via **Change API key** in the menu.
+Both are stored only on the phone. On Android they are encrypted at rest with
+AES-256-GCM; the encryption key never leaves the AndroidKeyStore
+(`KeyStoreCipher.kt`, called from Rust via JNI). Existing plaintext key files
+from older versions are migrated (re-encrypted in place) on first read. On the
+desktop preview server the key stays a mode-0600 plaintext file in the
+app-private config directory (`…/de.st0pfen.openroutermobile/`). Keys never
+leave the device except as the `Authorization` header towards `openrouter.ai`.
+You can change either key later via **Change API key** in the menu.
+
+Optional **biometric app lock** (Chat options → App lock) stores a local toggle
+and shows a lock overlay on start and after resuming (hidden ≥ 15 s). It calls
+`window.__TAURI__.biometric.authenticate` when the optional Tauri biometric
+plugin exports it; without that plugin the toggle is stored but unlock is a
+no-op. The plugin is not bundled in this repo.
 
 ## How it works
 
