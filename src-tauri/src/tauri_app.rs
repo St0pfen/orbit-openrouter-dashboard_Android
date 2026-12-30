@@ -4,7 +4,8 @@ use futures_util::StreamExt;
 use openrouter_mobile::http_error::format_http_error;
 use openrouter_mobile::openrouter::{
     chat_request_body, endpoint_path, trim_activity, trim_credits, trim_endpoints,
-    trim_generation, trim_key, trim_models, web_search_tools, ChatOptions,
+    trim_generation, trim_key, trim_keys, trim_models, trim_presets, web_search_tools,
+    ChatOptions,
 };
 use openrouter_mobile::{REQUEST_TIMEOUT, STREAM_HANDSHAKE_TIMEOUT};
 use serde_json::{json, Value};
@@ -129,6 +130,38 @@ async fn get_json(state: &AppState, path: &str) -> Result<Value, String> {
     get_json_with_key(state, path, &key).await
 }
 
+async fn post_json_with_key(
+    state: &AppState,
+    path: &str,
+    key: &str,
+    body: &Value,
+) -> Result<Value, String> {
+    let resp = state
+        .request(reqwest::Method::POST, path, key)
+        .json(body)
+        .send()
+        .await
+        .map_err(|e| format!("upstream request failed: {e}"))?;
+    let status = resp.status();
+    let retry_after = resp
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("upstream read failed: {e}"))?;
+    if !status.is_success() {
+        return Err(format_http_error(
+            status.as_u16(),
+            retry_after.as_deref(),
+            &text,
+        ));
+    }
+    serde_json::from_str(&text).map_err(|_| "invalid upstream response".to_string())
+}
+
 fn encode_query(v: &str) -> String {
     v.bytes()
         .map(|b| match b {
@@ -208,6 +241,69 @@ async fn generation(state: State<'_, AppState>, id: String) -> Result<Value, Str
     let path = format!("/generation?id={}", encode_query(&id));
     let v = get_json(&state, &path).await?;
     Ok(trim_generation(&v))
+}
+
+#[tauri::command]
+async fn generation_feedback(
+    state: State<'_, AppState>,
+    id: String,
+    rating: String,
+) -> Result<Value, String> {
+    if rating != "up" && rating != "down" {
+        return Err("invalid rating".to_string());
+    }
+    if id.trim().is_empty() {
+        return Err("invalid generation id".to_string());
+    }
+    let mgmt = read_key(&state.mgmt_key_path).ok_or_else(|| "no management key".to_string())?;
+    let path = format!("/generation/{}/feedback", encode_query(&id));
+    post_json_with_key(&state, &path, &mgmt, &json!({ "rating": rating })).await
+}
+
+#[tauri::command]
+async fn presets(state: State<'_, AppState>) -> Result<Vec<Value>, String> {
+    let mgmt = read_key(&state.mgmt_key_path).ok_or_else(|| "no management key".to_string())?;
+    let v = get_json_with_key(&state, "/presets", &mgmt).await?;
+    Ok(trim_presets(&v))
+}
+
+#[tauri::command]
+async fn save_preset(
+    state: State<'_, AppState>,
+    name: String,
+    model: String,
+    params: Option<Value>,
+) -> Result<Value, String> {
+    let mgmt = read_key(&state.mgmt_key_path).ok_or_else(|| "no management key".to_string())?;
+    let name = name.trim();
+    let model = model.trim();
+    if name.is_empty() || model.is_empty() {
+        return Err("preset name and model are required".to_string());
+    }
+    let mut body = serde_json::Map::new();
+    body.insert("name".into(), json!(name));
+    body.insert("model".into(), json!(model));
+    if let Some(p) = params {
+        for field in ["temperature", "top_p", "max_completion_tokens", "seed"] {
+            if let Some(x) = p.get(field).and_then(Value::as_f64) {
+                body.insert(field.into(), json!(x));
+            }
+        }
+        if let Some(re) = p.get("reasoning_effort").and_then(Value::as_str) {
+            let re = re.trim().to_lowercase();
+            if ["low", "medium", "high"].contains(&re.as_str()) {
+                body.insert("reasoning_effort".into(), json!(re));
+            }
+        }
+    }
+    post_json_with_key(&state, "/presets", &mgmt, &Value::Object(body)).await
+}
+
+#[tauri::command]
+async fn keys(state: State<'_, AppState>) -> Result<Vec<Value>, String> {
+    let mgmt = read_key(&state.mgmt_key_path).ok_or_else(|| "no management key".to_string())?;
+    let v = get_json_with_key(&state, "/keys", &mgmt).await?;
+    Ok(trim_keys(&v))
 }
 
 #[tauri::command]
@@ -382,6 +478,10 @@ pub fn run() {
             credits,
             activity,
             generation,
+            generation_feedback,
+            presets,
+            save_preset,
+            keys,
             has_mgmt_key,
             save_mgmt_key,
             chat,

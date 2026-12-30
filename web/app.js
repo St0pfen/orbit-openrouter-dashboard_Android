@@ -38,6 +38,9 @@ const KEY_TTL_MS = 30000;
 let activityDays = 30, activityModel = '', lastActivityRows = null, activityFetchedAt = null;
 let activitySeq = 0, activityError = null;
 const ACTIVITY_TTL_MS = 5 * 60 * 1000;
+let orPresets = null, orPresetsLoading = false, orPresetsError = null;
+let keysRows = null, keysSeq = 0;
+let feedbackBusy = '';
 let meta = MetaLib.initialMeta(typeof navigator === 'undefined' ? true : navigator.onLine !== false);
 const TAURI = !!(window.__TAURI__ && window.__TAURI__.core);
 const invoke = TAURI ? window.__TAURI__.core.invoke : null;
@@ -390,7 +393,7 @@ async function loadMeta() {
   let auth = false;
   if (mr.status === 'fulfilled') {
     models = Array.isArray(mr.value) ? mr.value : [];
-    if (!model || !models.some((m) => m.id === model)) { model = models[0] ? models[0].id : ''; save(); }
+    if (!model || (!model.startsWith('@preset/') && !models.some((m) => m.id === model))) { model = models[0] ? models[0].id : ''; save(); }
     meta = MetaLib.reduceMeta(meta, { type: 'models-ok', models });
   } else {
     const err = MetaLib.classifyError(mr.reason, meta.online);
@@ -481,7 +484,8 @@ function openSheet(title, mode) {
   search.setAttribute('aria-label', mode === 'logs' ? 'Search logs' : mode === 'chats' ? 'Search chats' : 'Search models');
   search.value = '';
   debouncedSearch.cancel();
-  if (mode === 'options') { editingSysId = null; snippetDraft = null; snippetQuery = ''; }
+  if (mode === 'options') { editingSysId = null; snippetDraft = null; snippetQuery = ''; orPresets = null; orPresetsError = null; }
+  if (mode === 'keys') { keysRows = null; }
   fillSheet();
   if (!sheet.open) sheet.showModal();
   const titleEl = $('#sheetTitle');
@@ -650,10 +654,12 @@ function fillSheet() {
     renderActivity(body);
   } else if (sheetMode === 'logs') {
     renderLogs(body);
+  } else if (sheetMode === 'keys') {
+    renderKeys(body);
   } else if (sheetMode === 'options') {
     renderOptions(body);
   } else {
-    for (const [title, mode] of [['Credits', 'credits'], ['Activity', 'activity'], ['Logs', 'logs']]) {
+    for (const [title, mode] of [['Credits', 'credits'], ['Activity', 'activity'], ['Logs', 'logs'], ['API keys', 'keys']]) {
       const b = document.createElement('button');
       b.className = 'row';
       b.textContent = title;
@@ -843,6 +849,32 @@ async function fetchJson(path) {
     throw err;
   }
   return r.json();
+}
+async function postJson(path, body) {
+  const r = await fetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...hdr() },
+    body: JSON.stringify(body),
+  });
+  if (!r.ok) {
+    let msg = 'HTTP ' + r.status;
+    try {
+      const j = await r.json();
+      msg = (j && j.error && j.error.message) || (typeof j.error === 'string' ? j.error : '') || msg;
+    } catch {}
+    const err = new Error(msg);
+    err.status = r.status;
+    const ra = r.headers && r.headers.get ? r.headers.get('Retry-After') : null;
+    const retryAfterMs = RateLib.parseRetryAfter(ra, Date.now());
+    if (retryAfterMs != null) err.retryAfterMs = retryAfterMs;
+    throw err;
+  }
+  return r.json();
+}
+async function hasMgmtKey() {
+  if (TAURI) return !!(await invoke('has_mgmt_key').catch(() => false));
+  const r = await fetch('/api/keys', { headers: hdr() }).catch(() => null);
+  return !!(r && r.ok);
 }
 function money(v, digits) { return FormatLib.money(v, digits); }
 function compactNum(v) { return FormatLib.compactNum(v); }
@@ -1094,10 +1126,10 @@ async function renderCredits(body) {
   }
 }
 
-function renderMgmtForm(body) {
+function renderMgmtForm(body, nextTitle, nextMode) {
   body.append(div(
     'sheet-note',
-    'Activity needs an OpenRouter management key (openrouter.ai → Settings → Management Keys). It is stored separately from the API key.'
+    'This needs an OpenRouter management key (openrouter.ai → Settings → Management Keys). It is stored separately from the API key.'
   ));
   if (!TAURI) body.append(div('sheet-note', 'Preview server: set OPENROUTER_MANAGEMENT_KEY in the server environment and restart it.'));
   const form = document.createElement('form');
@@ -1124,13 +1156,90 @@ function renderMgmtForm(body) {
     btn.disabled = true;
     try {
       await invoke('save_mgmt_key', { key });
-      openSheet('Activity', 'activity');
+      openSheet(nextTitle || 'Activity', nextMode || 'activity');
     } catch (err) {
       note.textContent = String((err && err.message) || err);
       btn.disabled = false;
     }
   };
   body.append(form, note);
+}
+
+// ---- read-only API key list (management key) ----
+async function renderKeys(body, force) {
+  if (keysRows === null || force) {
+    if (force) keysRows = null;
+    body.innerHTML = '';
+    body.append(div('sheet-note', keysRows === null ? 'Loading…' : 'Refreshing…'));
+    const seq = ++keysSeq;
+    try {
+      if (TAURI && !(await invoke('has_mgmt_key').catch(() => false))) {
+        if (seq !== keysSeq || sheetMode !== 'keys') return;
+        body.innerHTML = '';
+        renderMgmtForm(body, 'API keys', 'keys');
+        return;
+      }
+      let rows;
+      if (TAURI) {
+        rows = await invoke('keys');
+      } else {
+        const r = await fetch('/api/keys', { headers: hdr() });
+        if (!r.ok) {
+          let j = {};
+          try { j = await r.json(); } catch {}
+          if (r.status === 400 && j.error === 'no management key') {
+            if (seq !== keysSeq || sheetMode !== 'keys') return;
+            body.innerHTML = '';
+            renderMgmtForm(body, 'API keys', 'keys');
+            return;
+          }
+          throw new Error((j.error && j.error.message) || (typeof j.error === 'string' ? j.error : '') || ('HTTP ' + r.status));
+        }
+        rows = await r.json();
+      }
+      if (seq !== keysSeq || sheetMode !== 'keys') return;
+      keysRows = Array.isArray(rows) ? rows : [];
+    } catch (err) {
+      if (seq !== keysSeq || sheetMode !== 'keys') return;
+      body.innerHTML = '';
+      body.append(errNote('Could not load API keys. ' + String((err && err.message) || err)));
+      const retry = document.createElement('button');
+      retry.type = 'button';
+      retry.className = 'row retry-btn';
+      retry.textContent = 'Retry';
+      retry.onclick = () => { renderKeys(body, true); };
+      body.append(retry);
+      return;
+    }
+  }
+  body.innerHTML = '';
+  const sum = OptionsLib.summarizeKeys(keysRows || []);
+  const head = div('opt-actions');
+  head.append(div('sheet-note', sum.total + ' key' + (sum.total === 1 ? '' : 's') + (sum.disabled ? ' · ' + sum.disabled + ' disabled' : '')));
+  const refresh = document.createElement('button');
+  refresh.type = 'button';
+  refresh.className = 'chip';
+  refresh.textContent = 'Refresh';
+  refresh.onclick = () => { renderKeys(body, true); };
+  head.append(refresh);
+  body.append(head);
+  if (!sum.keys.length) {
+    body.append(div('sheet-note', 'No API keys reported.'));
+    return;
+  }
+  for (const k of sum.keys) {
+    const card = div('account-card');
+    const label = div('kv-line', k.label + (k.disabled ? ' · disabled' : ''));
+    if (k.disabled) label.classList.add('err');
+    card.append(label);
+    const limitText = k.limit == null
+      ? 'no limit'
+      : money(k.limit, 2) + (k.limit_remaining == null ? '' : ' · ' + money(k.limit_remaining, 2) + ' remaining');
+    card.append(div('kv-line', 'usage ' + money(k.usage, 2) + ' · limit ' + limitText));
+    card.append(div('kv-line', 'expires ' + dash(k.expires) + (k.hash ? ' · hash ' + String(k.hash).slice(0, 8) + '…' : '')));
+    body.append(card);
+  }
+  body.append(div('sheet-note', 'Read-only: creating, editing or deleting keys is not available here.'));
 }
 
 async function renderActivity(body, force) {
@@ -1439,11 +1548,13 @@ async function renderLogDetail(body, e) {
     return;
   }
   server.textContent = 'Loading…';
+  let detailLoaded = false;
   try {
     let g;
     if (TAURI) g = await invoke('generation', { id: e.id });
     else g = await fetchJson('/api/generation?id=' + encodeURIComponent(e.id));
     if (activeLog !== e) return;
+    detailLoaded = true;
     server.innerHTML = '';
     const fields = [
       ['id', g.id], ['model', g.model], ['provider', g.provider_name],
@@ -1462,6 +1573,49 @@ async function renderLogDetail(body, e) {
     server.innerHTML = '';
     server.append(errNote(String((err && err.message) || err)));
   }
+  if (!detailLoaded && activeLog !== e) return;
+  if (!(await hasMgmtKey().catch(() => false)) || activeLog !== e) return;
+  const fb = div('log-feedback');
+  const up = document.createElement('button');
+  up.type = 'button';
+  up.className = 'chip';
+  up.textContent = '👍 Helpful';
+  up.setAttribute('aria-label', 'Thumbs up for this generation');
+  const down = document.createElement('button');
+  down.type = 'button';
+  down.className = 'chip';
+  down.textContent = '👎 Not helpful';
+  down.setAttribute('aria-label', 'Thumbs down for this generation');
+  const status = div('sheet-note');
+  const buttons = [up, down];
+  const submit = async (rating) => {
+    if (feedbackBusy) return;
+    feedbackBusy = rating;
+    for (const b of buttons) b.disabled = true;
+    status.className = 'sheet-note';
+    status.textContent = 'Sending feedback…';
+    try {
+      const payload = OptionsLib.feedbackBody(rating);
+      if (TAURI) {
+        await invoke('generation_feedback', { id: e.id, rating });
+      } else {
+        await postJson('/api/generation/' + encodeURIComponent(e.id) + '/feedback', payload);
+      }
+      status.textContent = rating === 'up' ? 'Thanks — marked as helpful.' : 'Thanks — marked as not helpful.';
+      for (const b of buttons) b.classList.remove('active');
+      (rating === 'up' ? up : down).classList.add('active');
+    } catch (err) {
+      status.className = 'sheet-note err';
+      status.textContent = 'Feedback failed: ' + String((err && err.message) || err);
+      for (const b of buttons) b.disabled = false;
+    } finally {
+      feedbackBusy = '';
+    }
+  };
+  up.onclick = () => { submit('up'); };
+  down.onclick = () => { submit('down'); };
+  fb.append(up, down);
+  body.append(div('section-title', 'Feedback'), fb, status);
 }
 
 // ---- chat options: system prompt profiles, parameters, prompt snippets ----
@@ -1488,6 +1642,44 @@ function insertSnippet(text) {
   if (sheet.open) sheet.close();
   input.focus();
   input.setSelectionRange(res.start, res.end);
+}
+
+async function loadOrPresets() {
+  if (orPresetsLoading) return;
+  orPresetsLoading = true;
+  orPresetsError = null;
+  try {
+    if (TAURI) {
+      if (!(await invoke('has_mgmt_key').catch(() => false))) {
+        orPresets = [];
+        orPresetsError = 'Management key required';
+      } else {
+        const rows = await invoke('presets');
+        orPresets = Array.isArray(rows) ? rows : [];
+      }
+    } else {
+      const r = await fetch('/api/presets', { headers: hdr() });
+      if (!r.ok) {
+        let j = {};
+        try { j = await r.json(); } catch {}
+        if (r.status === 400 && j.error === 'no management key') {
+          orPresets = [];
+          orPresetsError = 'Management key required';
+        } else {
+          throw new Error((j.error && j.error.message) || (typeof j.error === 'string' ? j.error : '') || ('HTTP ' + r.status));
+        }
+      } else {
+        const rows = await r.json();
+        orPresets = Array.isArray(rows) ? rows : [];
+      }
+    }
+  } catch (err) {
+    orPresets = [];
+    orPresetsError = String((err && err.message) || err);
+  } finally {
+    orPresetsLoading = false;
+    if (sheet.open && sheetMode === 'options') fillSheet();
+  }
 }
 
 function renderOptions(body) {
@@ -1668,6 +1860,80 @@ function renderOptions(body) {
   effortWrap.append(effort);
   grid.append(effortWrap);
   body.append(grid);
+
+  // --- OpenRouter presets (management key) ---
+  body.append(div('section-title', 'OpenRouter presets'));
+  if (orPresets === null) {
+    body.append(div('sheet-note', 'Loading presets…'));
+    if (!orPresetsLoading) loadOrPresets();
+  } else if (orPresetsError === 'Management key required') {
+    body.append(div('sheet-note', 'Presets need an OpenRouter management key (Activity → save management key).'));
+  } else if (orPresetsError && !orPresets.length) {
+    body.append(errNote('Presets unavailable: ' + orPresetsError));
+  } else {
+    if (orPresetsError) body.append(errNote('Presets refresh failed: ' + orPresetsError));
+    if (!orPresets.length) {
+      body.append(div('sheet-note', 'No presets saved yet.'));
+    }
+    for (const p of orPresets) {
+      const ref = OptionsLib.presetModel(p);
+      if (!ref) continue;
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'row' + (model === ref ? ' selected' : '');
+      row.append(div('name', p.name || p.slug || ref));
+      row.append(div('row-sub', ref + (p.model ? ' · ' + p.model : '')));
+      row.onclick = () => {
+        if (!chatMutable()) return;
+        model = ref;
+        save();
+        setModelLabel();
+        notice('Next message uses preset ' + (p.name || p.slug || ref) + '.');
+        sheet.close();
+      };
+      body.append(row);
+    }
+    const form = document.createElement('form');
+    form.className = 'opt-form';
+    const nameIn = document.createElement('input');
+    nameIn.type = 'text';
+    nameIn.placeholder = 'New preset name';
+    nameIn.setAttribute('aria-label', 'New preset name');
+    nameIn.autocomplete = 'off';
+    const savePresetBtn = document.createElement('button');
+    savePresetBtn.type = 'submit';
+    savePresetBtn.className = 'chip';
+    savePresetBtn.textContent = 'Save current params as preset';
+    const status = div('sheet-note');
+    form.append(nameIn, savePresetBtn, status);
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      const name = nameIn.value.trim();
+      if (!name) { status.textContent = 'Enter a preset name.'; return; }
+      if (!chatMutable()) return;
+      if (!confirm('Save current chat parameters as a new preset "' + name + '"?')) return;
+      const params = OptionsLib.filterParams(c.params);
+      savePresetBtn.disabled = true;
+      status.className = 'sheet-note';
+      status.textContent = 'Saving preset…';
+      try {
+        if (TAURI) {
+          await invoke('save_preset', { name, model, params });
+        } else {
+          await postJson('/api/presets', { name, model, ...params });
+        }
+        notice('Preset saved.');
+        orPresets = null;
+        orPresetsError = null;
+        fillSheet();
+      } catch (err) {
+        status.className = 'sheet-note err';
+        status.textContent = 'Save preset failed: ' + String((err && err.message) || err);
+        savePresetBtn.disabled = false;
+      }
+    };
+    body.append(form);
+  }
 
   // --- Prompt snippets ---
   body.append(div('section-title', 'Prompt snippets'));

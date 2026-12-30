@@ -250,6 +250,97 @@ async fn mock_endpoints(
     .into_response()
 }
 
+async fn mock_generation_feedback(
+    State(()): State<()>,
+    h: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
+        != Some("Bearer mgmt-test-key")
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": {"message": "management key required"}})),
+        )
+            .into_response();
+    }
+    if id != "gen-abc" {
+        return (StatusCode::NOT_FOUND, Json(json!({"error": {"message": "not found"}})))
+            .into_response();
+    }
+    if body["rating"] != json!("up") && body["rating"] != json!("down") {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": "bad rating"}})))
+            .into_response();
+    }
+    Json(json!({"data": {"success": true, "id": id, "rating": body["rating"]}})).into_response()
+}
+
+async fn mock_presets_list(State(()): State<()>, h: HeaderMap) -> Response {
+    if h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
+        != Some("Bearer mgmt-test-key")
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": {"message": "management key required"}})),
+        )
+            .into_response();
+    }
+    Json(json!({"data": [
+        {
+            "id": "p1", "name": "My Preset", "slug": "my-preset", "status": "active",
+            "creator_user_id": "user-secret", "workspace_id": "ws",
+            "designated_version": {"config": {"model": "m/one", "temperature": 0.5}},
+            "created_at": "2026-04-20T10:00:00Z", "updated_at": "2026-04-21T10:00:00Z"
+        }
+    ]}))
+    .into_response()
+}
+
+async fn mock_presets_create(
+    State(()): State<()>,
+    h: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
+        != Some("Bearer mgmt-test-key")
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": {"message": "management key required"}})),
+        )
+            .into_response();
+    }
+    Json(json!({"data": {
+        "id": "p-new", "name": body["name"], "slug": "new-preset", "status": "active",
+        "designated_version": {"config": {
+            "model": body["model"], "temperature": body["temperature"]
+        }}
+    }}))
+    .into_response()
+}
+
+async fn mock_keys(State(()): State<()>, h: HeaderMap) -> Response {
+    if h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
+        != Some("Bearer mgmt-test-key")
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": {"message": "management key required"}})),
+        )
+            .into_response();
+    }
+    Json(json!({"data": [
+        {
+            "hash": "abc", "label": "Prod", "name": "My Key", "usage": 25.5,
+            "limit": 100, "limit_remaining": 74.5, "disabled": false,
+            "expires_at": "2027-12-31T23:59:59Z", "workspace_id": "ws",
+            "creator_user_id": "user-secret"
+        }
+    ]}))
+    .into_response()
+}
+
 async fn spawn_mock() -> String {
     let router = Router::new()
         .route("/models", get(mock_models))
@@ -258,6 +349,9 @@ async fn spawn_mock() -> String {
         .route("/credits", get(mock_credits))
         .route("/activity", get(mock_activity))
         .route("/generation", get(mock_generation))
+        .route("/generation/{id}/feedback", post(mock_generation_feedback))
+        .route("/presets", get(mock_presets_list).post(mock_presets_create))
+        .route("/keys", get(mock_keys))
         .route("/chat/completions", post(mock_chat))
         .layer(DefaultBodyLimit::max(20 * 1024 * 1024))
         .with_state(());
@@ -663,6 +757,169 @@ async fn generation_returns_trimmed_detail() {
             "tokens_reasoning": 2, "usage": 0.01, "streamed": true, "cancelled": false,
             "is_byok": false
         })
+    );
+}
+
+#[tokio::test]
+async fn generation_feedback_requires_management_key() {
+    let app = test_app().await;
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/generation/gen-abc/feedback")
+        .header("x-access-token", TOKEN)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"rating": "up"}).to_string()))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(resp).await, json!({"error": "no management key"}));
+}
+
+#[tokio::test]
+async fn generation_feedback_posts_rating_with_management_key() {
+    let app = test_app_with_mgmt().await;
+    for rating in ["up", "down"] {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/generation/gen-abc/feedback")
+            .header("x-access-token", TOKEN)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({"rating": rating}).to_string()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{rating}");
+        assert_eq!(
+            body_json(resp).await,
+            json!({"data": {"success": true, "id": "gen-abc", "rating": rating}})
+        );
+    }
+}
+
+#[tokio::test]
+async fn generation_feedback_rejects_invalid_rating() {
+    let app = test_app_with_mgmt().await;
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/generation/gen-abc/feedback")
+        .header("x-access-token", TOKEN)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"rating": "meh"}).to_string()))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(resp).await, json!({"error": "invalid rating"}));
+}
+
+#[tokio::test]
+async fn presets_require_management_key_and_return_trimmed_list() {
+    let app = test_app().await;
+    let req = Request::builder()
+        .uri("/api/presets")
+        .header("x-access-token", TOKEN)
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(resp).await, json!({"error": "no management key"}));
+
+    let app = test_app_with_mgmt().await;
+    let req = Request::builder()
+        .uri("/api/presets")
+        .header("x-access-token", TOKEN)
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(resp).await,
+        json!([{
+            "id": "p1", "name": "My Preset", "slug": "my-preset", "status": "active",
+            "model": "m/one", "created_at": "2026-04-20T10:00:00Z",
+            "updated_at": "2026-04-21T10:00:00Z"
+        }])
+    );
+}
+
+#[tokio::test]
+async fn create_preset_validates_and_forwards_whitelisted_params() {
+    let app = test_app().await;
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/presets")
+        .header("x-access-token", TOKEN)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"name": "P", "model": "m/one"}).to_string()))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(resp).await, json!({"error": "no management key"}));
+
+    let app = test_app_with_mgmt().await;
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/presets")
+        .header("x-access-token", TOKEN)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"model": "m/one"}).to_string()))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body_json(resp).await,
+        json!({"error": "preset name and model are required"})
+    );
+
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/presets")
+        .header("x-access-token", TOKEN)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "name": "New Preset", "model": "m/one", "temperature": 0.4,
+                "reasoning_effort": "HIGH", "unknown": "ignored"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(resp).await,
+        json!({"data": {
+            "id": "p-new", "name": "New Preset", "slug": "new-preset", "status": "active",
+            "designated_version": {"config": {"model": "m/one", "temperature": 0.4}}
+        }})
+    );
+}
+
+#[tokio::test]
+async fn keys_require_management_key_and_return_read_only_rows() {
+    let app = test_app().await;
+    let req = Request::builder()
+        .uri("/api/keys")
+        .header("x-access-token", TOKEN)
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(resp).await, json!({"error": "no management key"}));
+
+    let app = test_app_with_mgmt().await;
+    let req = Request::builder()
+        .uri("/api/keys")
+        .header("x-access-token", TOKEN)
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(resp).await,
+        json!([{
+            "hash": "abc", "label": "Prod", "usage": 25.5, "limit": 100,
+            "limit_remaining": 74.5, "disabled": false,
+            "expires_at": "2027-12-31T23:59:59Z"
+        }])
     );
 }
 

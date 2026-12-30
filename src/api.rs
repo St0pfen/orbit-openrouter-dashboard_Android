@@ -1,7 +1,8 @@
 use crate::http_error::format_http_error;
 use crate::openrouter::{
     chat_request_body, endpoint_path, trim_activity, trim_credits, trim_endpoints,
-    trim_generation, trim_key, trim_models, web_search_tools, ChatOptions,
+    trim_generation, trim_key, trim_keys, trim_models, trim_presets, web_search_tools,
+    ChatOptions,
 };
 use crate::AppState;
 use axum::body::Body;
@@ -37,6 +38,9 @@ pub fn router(state: AppState) -> Router {
         .route("/credits", get(credits))
         .route("/activity", get(activity))
         .route("/generation", get(generation))
+        .route("/generation/{id}/feedback", post(generation_feedback))
+        .route("/presets", get(presets).post(create_preset))
+        .route("/keys", get(keys))
         .route(
             "/chat",
             post(chat).layer(DefaultBodyLimit::max(CHAT_BODY_LIMIT)),
@@ -196,16 +200,23 @@ async fn read_limited(mut resp: reqwest::Response, max: usize) -> Result<Vec<u8>
     Ok(buf)
 }
 
-/// GET an upstream JSON document with the given bearer key; upstream errors are
-/// returned as JSON with their status, invalid JSON becomes 502.
-async fn upstream_json(st: &AppState, path: &str, key: &str) -> Result<Value, Response> {
-    let resp = match st
+/// Request an upstream JSON document with method/optional JSON body; upstream
+/// errors are returned as JSON with their status, invalid JSON becomes 502.
+async fn upstream_json_with(
+    st: &AppState,
+    method: reqwest::Method,
+    path: &str,
+    key: &str,
+    body: Option<&Value>,
+) -> Result<Value, Response> {
+    let mut req = st
         .client
-        .get(format!("{}{}", st.base_url, path))
-        .bearer_auth(key)
-        .send()
-        .await
-    {
+        .request(method, format!("{}{}", st.base_url, path))
+        .bearer_auth(key);
+    if let Some(b) = body {
+        req = req.json(b);
+    }
+    let resp = match req.send().await {
         Ok(r) => r,
         Err(e) => return Err(upstream_failed(e)),
     };
@@ -222,6 +233,21 @@ async fn upstream_json(st: &AppState, path: &str, key: &str) -> Result<Value, Re
     serde_json::from_slice::<Value>(&bytes).map_err(|_| {
         (StatusCode::BAD_GATEWAY, Json(json!({"error": "invalid upstream response"}))).into_response()
     })
+}
+
+/// GET an upstream JSON document with the given bearer key.
+async fn upstream_json(st: &AppState, path: &str, key: &str) -> Result<Value, Response> {
+    upstream_json_with(st, reqwest::Method::GET, path, key, None).await
+}
+
+/// POST an upstream JSON document with the given bearer key.
+async fn upstream_json_post(
+    st: &AppState,
+    path: &str,
+    key: &str,
+    body: &Value,
+) -> Result<Value, Response> {
+    upstream_json_with(st, reqwest::Method::POST, path, key, Some(body)).await
 }
 
 fn encode_query(v: &str) -> String {
@@ -273,6 +299,114 @@ async fn generation(State(st): State<AppState>, Query(q): Query<GenerationQuery>
     let path = format!("/generation?id={}", encode_query(&q.id));
     match upstream_json(&st, &path, &st.api_key).await {
         Ok(v) => Json(trim_generation(&v)).into_response(),
+        Err(r) => r,
+    }
+}
+
+#[derive(Deserialize)]
+struct FeedbackRequest {
+    rating: String,
+}
+
+/// POST /api/generation/{id}/feedback — thumbs up/down on a generation. Needs
+/// the management key; rating must be `up` or `down`.
+async fn generation_feedback(
+    State(st): State<AppState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    payload: Result<Json<FeedbackRequest>, JsonRejection>,
+) -> Response {
+    let Some(mgmt) = st.management_key.as_deref() else {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "no management key"})))
+            .into_response();
+    };
+    let req = match payload {
+        Ok(Json(req)) => req,
+        Err(rejection) => {
+            let status = rejection.status();
+            return (status, Json(json!({"error": rejection.body_text()}))).into_response();
+        }
+    };
+    if req.rating != "up" && req.rating != "down" {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "invalid rating"})))
+            .into_response();
+    }
+    if id.trim().is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "invalid generation id"})))
+            .into_response();
+    }
+    let path = format!("/generation/{}/feedback", encode_query(&id));
+    match upstream_json_post(&st, &path, mgmt, &json!({"rating": req.rating})).await {
+        Ok(v) => Json(v).into_response(),
+        Err(r) => r,
+    }
+}
+
+/// GET /api/presets — list OpenRouter presets (management key).
+async fn presets(State(st): State<AppState>) -> Response {
+    let Some(mgmt) = st.management_key.as_deref() else {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "no management key"})))
+            .into_response();
+    };
+    match upstream_json(&st, "/presets", mgmt).await {
+        Ok(v) => Json(Value::Array(trim_presets(&v))).into_response(),
+        Err(r) => r,
+    }
+}
+
+/// POST /api/presets — create a preset from the current chat params (name,
+/// model and supported sampling parameters only).
+async fn create_preset(
+    State(st): State<AppState>,
+    payload: Result<Json<Value>, JsonRejection>,
+) -> Response {
+    let Some(mgmt) = st.management_key.as_deref() else {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "no management key"})))
+            .into_response();
+    };
+    let Json(v) = match payload {
+        Ok(p) => p,
+        Err(rejection) => {
+            let status = rejection.status();
+            return (status, Json(json!({"error": rejection.body_text()}))).into_response();
+        }
+    };
+    let name = v["name"].as_str().map(str::trim).unwrap_or("");
+    let model = v["model"].as_str().map(str::trim).unwrap_or("");
+    if name.is_empty() || model.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "preset name and model are required"})),
+        )
+            .into_response();
+    }
+    let mut body = serde_json::Map::new();
+    body.insert("name".into(), json!(name));
+    body.insert("model".into(), json!(model));
+    for field in ["temperature", "top_p", "max_completion_tokens", "seed"] {
+        if let Some(x) = v.get(field).and_then(Value::as_f64) {
+            body.insert(field.into(), json!(x));
+        }
+    }
+    if let Some(re) = v.get("reasoning_effort").and_then(Value::as_str) {
+        let re = re.trim().to_lowercase();
+        if ["low", "medium", "high"].contains(&re.as_str()) {
+            body.insert("reasoning_effort".into(), json!(re));
+        }
+    }
+    match upstream_json_post(&st, "/presets", mgmt, &Value::Object(body)).await {
+        Ok(v) => Json(v).into_response(),
+        Err(r) => r,
+    }
+}
+
+/// GET /api/keys — read-only list of API keys (management key).
+async fn keys(State(st): State<AppState>) -> Response {
+    let Some(mgmt) = st.management_key.as_deref() else {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "no management key"})))
+            .into_response();
+    };
+    match upstream_json(&st, "/keys", mgmt).await {
+        Ok(v) => Json(Value::Array(trim_keys(&v))).into_response(),
         Err(r) => r,
     }
 }

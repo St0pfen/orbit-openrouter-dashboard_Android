@@ -140,6 +140,50 @@ pub fn trim_generation(v: &Value) -> Value {
     })
 }
 
+/// Preset list from GET /presets. Only fields the UI needs are kept.
+pub fn trim_presets(v: &Value) -> Vec<Value> {
+    v["data"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|p| {
+                    json!({
+                        "id": p["id"],
+                        "name": p["name"],
+                        "slug": p["slug"],
+                        "status": p["status"],
+                        "model": p["designated_version"]["config"]["model"],
+                        "created_at": p["created_at"],
+                        "updated_at": p["updated_at"],
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Read-only key list from GET /keys (management key). Never exposes secrets.
+pub fn trim_keys(v: &Value) -> Vec<Value> {
+    v["data"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|k| {
+                    json!({
+                        "hash": k["hash"],
+                        "label": k["label"],
+                        "usage": k["usage"],
+                        "limit": k["limit"],
+                        "limit_remaining": k["limit_remaining"],
+                        "disabled": k["disabled"],
+                        "expires_at": k["expires_at"],
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn encode_segment(v: &str) -> String {
     v.bytes()
         .map(|b| match b {
@@ -501,6 +545,38 @@ mod tests {
             "id": "gen-both", "tokens_reasoning": 2, "native_tokens_reasoning": 7
         }});
         assert_eq!(trim_generation(&both)["tokens_reasoning"], json!(2));
+    }
+
+    #[test]
+    fn trims_presets_and_keys_to_ui_fields() {
+        let presets = json!({"data": [{
+            "id": "p1", "name": "My Preset", "slug": "my-preset", "status": "active",
+            "creator_user_id": "user-secret", "workspace_id": "ws",
+            "designated_version": {"config": {"model": "m/one", "temperature": 0.5}},
+            "created_at": "2026-04-20T10:00:00Z", "updated_at": "2026-04-21T10:00:00Z"
+        }]});
+        let out = trim_presets(&presets);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0], json!({
+            "id": "p1", "name": "My Preset", "slug": "my-preset", "status": "active",
+            "model": "m/one", "created_at": "2026-04-20T10:00:00Z",
+            "updated_at": "2026-04-21T10:00:00Z"
+        }));
+        assert!(trim_presets(&json!({"data": null})).is_empty());
+
+        let keys = json!({"data": [{
+            "hash": "abc", "label": "Prod", "name": "My Key", "usage": 25.5,
+            "limit": 100, "limit_remaining": 74.5, "disabled": false,
+            "expires_at": "2027-12-31T23:59:59Z", "workspace_id": "ws",
+            "creator_user_id": "user-secret"
+        }]});
+        let kout = trim_keys(&keys);
+        assert_eq!(kout, vec![json!({
+            "hash": "abc", "label": "Prod", "usage": 25.5, "limit": 100,
+            "limit_remaining": 74.5, "disabled": false,
+            "expires_at": "2027-12-31T23:59:59Z"
+        })]);
+        assert!(trim_keys(&json!({"data": []})).is_empty());
     }
 
     #[test]

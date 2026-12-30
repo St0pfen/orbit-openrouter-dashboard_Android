@@ -2021,3 +2021,48 @@ test('parseLine: delta annotations are surfaced', () => {
     { type: 'url_citation', url_citation: { url: 'https://example.com', title: 'Example' } },
   ]);
 });
+
+// ---- H8 generation feedback, presets, keys ----
+
+test('feedbackBody: accepts only up/down ratings', () => {
+  assert.deepEqual(OptionsLib.feedbackBody('up'), { rating: 'up' });
+  assert.deepEqual(OptionsLib.feedbackBody('down'), { rating: 'down' });
+  assert.throws(() => OptionsLib.feedbackBody('meh'), /invalid rating/i);
+  assert.throws(() => OptionsLib.feedbackBody(''), /invalid rating/i);
+  assert.throws(() => OptionsLib.feedbackBody(null), /invalid rating/i);
+});
+
+test('presetModel: builds @preset/slug references', () => {
+  assert.equal(OptionsLib.presetModel({ slug: 'email-copywriter' }), '@preset/email-copywriter');
+  assert.equal(OptionsLib.presetModel({ name: 'n', slug: 'code-reviewer' }), '@preset/code-reviewer');
+  assert.equal(OptionsLib.presetModel('@preset/ravenel-bridge'), '@preset/ravenel-bridge');
+  assert.equal(OptionsLib.presetModel('plain-slug'), '@preset/plain-slug');
+  assert.equal(OptionsLib.presetModel({ slug: '@preset/x' }), '@preset/x');
+  assert.equal(OptionsLib.presetModel({}), '');
+  assert.equal(OptionsLib.presetModel(null), '');
+  assert.equal(OptionsLib.presetModel('   '), '');
+});
+
+test('summarizeKeys: normalizes /keys payloads read-only', () => {
+  const payload = { data: [
+    {
+      hash: 'abc123', label: 'Production API Key', usage: 25.5, limit: 100,
+      limit_remaining: 74.5, disabled: false, expires_at: '2027-12-31T23:59:59Z',
+      name: 'My Key', extra: 'ignored',
+    },
+    { hash: 'def456', name: '', usage: null, limit: null, limit_remaining: null, disabled: true },
+  ] };
+  const summary = OptionsLib.summarizeKeys(payload);
+  assert.equal(summary.total, 2);
+  assert.equal(summary.disabled, 1);
+  assert.deepEqual(summary.keys[0], {
+    hash: 'abc123', label: 'Production API Key', usage: 25.5, limit: 100,
+    limit_remaining: 74.5, disabled: false, expires: '2027-12-31T23:59:59Z',
+  });
+  assert.deepEqual(summary.keys[1], {
+    hash: 'def456', label: 'Untitled', usage: 0, limit: null,
+    limit_remaining: null, disabled: true, expires: null,
+  });
+  assert.deepEqual(OptionsLib.summarizeKeys(null), { total: 0, disabled: 0, keys: [] });
+  assert.deepEqual(OptionsLib.summarizeKeys({ data: [] }), { total: 0, disabled: 0, keys: [] });
+});
