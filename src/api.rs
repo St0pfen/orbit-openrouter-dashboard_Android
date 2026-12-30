@@ -1,8 +1,10 @@
 use crate::http_error::format_http_error;
 use crate::openrouter::{
-    base64_encode, chat_request_body, endpoint_path, speech_request_body, transcription_request_body,
-    trim_activity, trim_credits, trim_endpoints, trim_generation, trim_key, trim_keys,
-    trim_models, trim_presets, web_search_tools, ChatOptions,
+    base64_encode, chat_request_body, endpoint_path, image_request_body, speech_request_body,
+    transcription_request_body, trim_activity, trim_credits, trim_endpoints, trim_generation,
+    trim_image_models, trim_images, trim_key, trim_keys, trim_models, trim_presets,
+    trim_video_models, trim_video_status, trim_video_submit, video_request_body, video_status_path,
+    web_search_tools, ChatOptions,
 };
 use crate::AppState;
 use axum::body::Body;
@@ -28,7 +30,7 @@ pub const CHAT_BODY_LIMIT: usize = 16 * 1024 * 1024;
 /// Upper bound for buffered upstream JSON GET responses.
 pub const MAX_JSON_GET_BYTES: usize = 10 * 1024 * 1024;
 
-const PREVIEW_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
+const PREVIEW_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; media-src 'self' data: https:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
 
 pub fn router(state: AppState) -> Router {
     let api = Router::new()
@@ -53,6 +55,17 @@ pub fn router(state: AppState) -> Router {
             "/speech",
             post(speech).layer(DefaultBodyLimit::max(CHAT_BODY_LIMIT)),
         )
+        .route("/images/models", get(image_models))
+        .route(
+            "/images",
+            post(generate_image).layer(DefaultBodyLimit::max(CHAT_BODY_LIMIT)),
+        )
+        .route("/videos/models", get(video_models))
+        .route(
+            "/videos",
+            post(generate_video).layer(DefaultBodyLimit::max(CHAT_BODY_LIMIT)),
+        )
+        .route("/videos/{id}", get(video_status))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
     let statics = Router::new()
         .route("/", get(index))
@@ -217,8 +230,20 @@ async fn upstream_json_with(
     key: &str,
     body: Option<&Value>,
 ) -> Result<Value, Response> {
-    let mut req = st
-        .client
+    upstream_json_with_client(&st.client, st, method, path, key, body).await
+}
+
+/// Same as upstream_json_with but on a specific client (e.g. the no-redirect
+/// poll client for video status).
+async fn upstream_json_with_client(
+    client: &reqwest::Client,
+    st: &AppState,
+    method: reqwest::Method,
+    path: &str,
+    key: &str,
+    body: Option<&Value>,
+) -> Result<Value, Response> {
+    let mut req = client
         .request(method, format!("{}{}", st.base_url, path))
         .bearer_auth(key);
     if let Some(b) = body {
@@ -688,6 +713,109 @@ async fn speech(
         "content_type": content_type,
     }))
     .into_response()
+}
+
+#[derive(Deserialize)]
+struct MediaRequest {
+    model: String,
+    prompt: String,
+}
+
+fn parse_media_request(payload: Result<Json<MediaRequest>, JsonRejection>) -> Result<MediaRequest, Response> {
+    match payload {
+        Ok(Json(req)) => Ok(req),
+        Err(rejection) => {
+            let status = rejection.status();
+            Err((status, Json(json!({"error": rejection.body_text()}))).into_response())
+        }
+    }
+}
+
+/// GET /api/images/models — image models trimmed to id/name/description.
+async fn image_models(State(st): State<AppState>) -> Response {
+    match upstream_json(&st, "/images/models", &st.api_key).await {
+        Ok(v) => Json(Value::Array(trim_image_models(&v))).into_response(),
+        Err(r) => r,
+    }
+}
+
+/// POST /api/images — {model, prompt} -> {images: [url…]}.
+async fn generate_image(
+    State(st): State<AppState>,
+    payload: Result<Json<MediaRequest>, JsonRejection>,
+) -> Response {
+    let req = match parse_media_request(payload) {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    let Some(body) = image_request_body(&req.model, &req.prompt) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "model and prompt are required"})),
+        )
+            .into_response();
+    };
+    match upstream_json_post(&st, "/images", &st.api_key, &body).await {
+        Ok(v) => Json(json!({"images": trim_images(&v)})).into_response(),
+        Err(r) => r,
+    }
+}
+
+/// GET /api/videos/models — video models trimmed to id/name/description.
+async fn video_models(State(st): State<AppState>) -> Response {
+    match upstream_json(&st, "/videos/models", &st.api_key).await {
+        Ok(v) => Json(Value::Array(trim_video_models(&v))).into_response(),
+        Err(r) => r,
+    }
+}
+
+/// POST /api/videos — {model, prompt} -> {id, status}.
+async fn generate_video(
+    State(st): State<AppState>,
+    payload: Result<Json<MediaRequest>, JsonRejection>,
+) -> Response {
+    let req = match parse_media_request(payload) {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    let Some(body) = video_request_body(&req.model, &req.prompt) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "model and prompt are required"})),
+        )
+            .into_response();
+    };
+    match upstream_json_post(&st, "/videos", &st.api_key, &body).await {
+        Ok(v) => Json(trim_video_submit(&v)).into_response(),
+        Err(r) => r,
+    }
+}
+
+/// GET /api/videos/{id} — poll video generation status (no redirects).
+async fn video_status(
+    State(st): State<AppState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    let Some(path) = video_status_path(&id) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid video id"})),
+        )
+            .into_response();
+    };
+    match upstream_json_with_client(
+        &st.poll_client,
+        &st,
+        reqwest::Method::GET,
+        &path,
+        &st.api_key,
+        None,
+    )
+    .await
+    {
+        Ok(v) => Json(trim_video_status(&v)).into_response(),
+        Err(r) => r,
+    }
 }
 
 #[cfg(test)]

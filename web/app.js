@@ -34,6 +34,19 @@ let modelFilter = 'all', modelSort = 'name', chatSort = 'recent';
 let curId = localStorage.getItem(CUR_KEY), model = localStorage.getItem(MODEL_KEY) || '';
 let webSearch = localStorage.getItem(WEB_KEY) === '1';
 let compareModel = localStorage.getItem(CMP_KEY) || '';
+let mode = 'chat';
+const CREATE_MODEL_KEYS = { image: 'orm.model.image', video: 'orm.model.video', audio: 'orm.model.audio' };
+let createModels = { image: [], video: [], audio: [] };
+let createSelected = {
+  image: localStorage.getItem(CREATE_MODEL_KEYS.image) || '',
+  video: localStorage.getItem(CREATE_MODEL_KEYS.video) || '',
+  audio: localStorage.getItem(CREATE_MODEL_KEYS.audio) || '',
+};
+let createLoaded = { image: false, video: false, audio: true };
+let createLoading = { image: false, video: false, audio: false };
+let createError = { image: null, video: null, audio: null };
+let createResults = [], createCardSeq = 0;
+let createSeq = 0, createPollTimer = null, createRunning = false;
 let streaming = false, afterToken = null, sheetMode = '';
 let keyStored = !!token, backGuard = false, ignorePop = false;
 let streamSeq = 0, activeStreamIds = [], abortControllers = [], cancelStream = null, activeLog = null;
@@ -280,6 +293,7 @@ function schedulePaint(msg, node) {
 function render() {
   chatEl.innerHTML = '';
   for (const m of cur().messages) chatEl.append(bubbleEl(m));
+  for (const card of createResults) paintCreateCard(card);
   scrollDown();
 }
 
@@ -303,6 +317,21 @@ function setModelLabel() {
   const btn = $('#modelBtn');
   if (!btn) return;
   syncWebToggle();
+  const modeBtnEl = $('#modeBtn');
+  if (modeBtnEl) modeBtnEl.textContent = CreateLib.label(mode) + ' ▾';
+  if (mode !== 'chat') {
+    const list = activeModelList(mode);
+    const sel = activeModelId(mode);
+    const cm = list.find((x) => x.id === sel);
+    if (createLoading[mode] && !list.length) {
+      btn.textContent = 'Loading models…';
+      btn.title = '';
+      return;
+    }
+    btn.textContent = (cm ? (cm.name || cm.id) : sel || 'Choose model') + ' ▾';
+    btn.title = '';
+    return;
+  }
   if (meta.modelsStatus === 'error' && meta.modelsError) {
     if (modelsCachedAt && models.length) {
       const cm = models.find((x) => x.id === model);
@@ -328,6 +357,335 @@ function setModelLabel() {
     (second ? ' vs ' + (second.name || second.id) : '') + ' ▾';
   btn.title = second ? 'Compare mode: each message goes to both models' : '';
 }
+// ---- generation modes (chat / image / video / audio) ----
+function activeModelList(modeId) {
+  if (modeId === 'chat') return models;
+  if (modeId === 'audio') return CreateLib.audioModels(models);
+  return createModels[modeId] || [];
+}
+function activeModelId(modeId) {
+  if (modeId === 'chat') return model;
+  return createSelected[modeId] || '';
+}
+function setActiveModel(modeId, id) {
+  if (modeId === 'chat') {
+    model = id;
+    save();
+  } else {
+    createSelected[modeId] = id;
+    StorageLib.write(localStorage, CREATE_MODEL_KEYS[modeId], id, () => notice(QUOTA_MSG));
+  }
+  setModelLabel();
+}
+function ensureModeSelection(modeId) {
+  if (!modeId || modeId === 'chat') return model;
+  const list = activeModelList(modeId);
+  if (modeId === 'audio') createModels.audio = list;
+  const eff = CreateLib.effectiveModel(list, createSelected[modeId]);
+  if (eff && eff !== createSelected[modeId]) {
+    createSelected[modeId] = eff;
+    StorageLib.write(localStorage, CREATE_MODEL_KEYS[modeId], eff, () => notice(QUOTA_MSG));
+  }
+  return eff;
+}
+async function loadCreateModels(modeId) {
+  if (modeId !== 'image' && modeId !== 'video') return;
+  if (createLoaded[modeId] || createLoading[modeId]) return;
+  createLoading[modeId] = true;
+  createError[modeId] = null;
+  setModelLabel();
+  if (sheet.open && sheetMode === 'models' && mode === modeId) fillSheet();
+  try {
+    let list;
+    if (TAURI) list = await invoke(modeId === 'image' ? 'image_models' : 'video_models');
+    else list = await fetchJson(modeId === 'image' ? '/api/images/models' : '/api/videos/models');
+    createModels[modeId] = Array.isArray(list) ? list : [];
+    createLoaded[modeId] = true;
+  } catch (e) {
+    createError[modeId] = e;
+    if (e && (e.status === 401 || isAuthError(e))) showToken(loadMeta);
+  } finally {
+    createLoading[modeId] = false;
+    ensureModeSelection(modeId);
+    if (sheet.open && sheetMode === 'models' && mode === modeId) fillSheet();
+    setModelLabel();
+  }
+}
+function fillCreateModelSheet(body) {
+  if (mode === 'image' || mode === 'video') loadCreateModels(mode);
+  const list = activeModelList(mode);
+  const err = createError[mode];
+  if (createLoading[mode] && !list.length) {
+    body.append(div('sheet-note', 'Loading models…'));
+    return;
+  }
+  if (err && !list.length) {
+    body.append(errNote('Could not load models. ' + ((err && err.message) || err)));
+    const retry = document.createElement('button');
+    retry.type = 'button';
+    retry.className = 'row retry-btn';
+    retry.textContent = 'Retry';
+    retry.onclick = () => {
+      createError[mode] = null;
+      createLoaded[mode] = false;
+      loadCreateModels(mode);
+    };
+    body.append(retry);
+    return;
+  }
+  const rows = CreateLib.filterModels(list, $('#search').value);
+  for (const m of rows) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'row' + (m.id === activeModelId(mode) ? ' selected' : '');
+    if (m.id === activeModelId(mode)) b.setAttribute('aria-current', 'true');
+    const top = document.createElement('div');
+    top.className = 'row-top';
+    const name = document.createElement('span');
+    name.className = 'name';
+    name.textContent = m.name || m.id;
+    top.append(name);
+    b.append(top, div('row-sub', m.id));
+    if (m.description) b.append(div('row-sub', m.description));
+    const choose = () => {
+      if (!chatMutable()) return;
+      setActiveModel(mode, m.id);
+      sheet.close();
+    };
+    b.onclick = choose;
+    activateOnKey(b, choose);
+    body.append(b);
+  }
+  if (!rows.length) body.append(div('sheet-note', 'No matching models.'));
+}
+function syncCreateModeUi() {
+  const isChat = CreateLib.isChat(mode);
+  for (const id of ['#webBtn', '#attachBtn']) {
+    const el = $(id);
+    if (el) el.hidden = !isChat;
+  }
+  const mic = $('#micBtn');
+  if (mic) mic.hidden = !isChat || !micSupported();
+  input.placeholder = CreateLib.placeholder(mode);
+  const modeBtnEl = $('#modeBtn');
+  if (modeBtnEl) modeBtnEl.textContent = CreateLib.label(mode) + ' ▾';
+  setModelLabel();
+}
+function cancelCreate() {
+  createSeq++;
+  if (createPollTimer) {
+    clearTimeout(createPollTimer);
+    createPollTimer = null;
+  }
+  const wasRunning = createRunning;
+  createRunning = false;
+  if (wasRunning && streaming) setStreaming(false);
+}
+function selectMode(next) {
+  const target = CreateLib.mode(next).id;
+  if (target === mode) {
+    sheet.close();
+    return;
+  }
+  if (createRunning || createPollTimer) cancelCreate();
+  mode = target;
+  ensureModeSelection(mode);
+  if (mode === 'image' || mode === 'video') loadCreateModels(mode);
+  syncCreateModeUi();
+  if (sheet.open && sheetMode === 'models') fillSheet();
+  sheet.close();
+}
+function finishCreate() {
+  createRunning = false;
+  if (streaming) setStreaming(false);
+}
+function applyVideoStatus(card, payload) {
+  const p = payload || {};
+  const st = String(p.status || card.status || '').trim().toLowerCase();
+  card.status = st || 'unknown';
+  if (typeof p.video_url === 'string' && p.video_url.trim()) card.videoUrl = p.video_url.trim();
+  if (p.error) card.error = String(p.error);
+  if (!card.error && (card.status === 'failed' || card.status === 'cancelled' || card.status === 'expired')) {
+    card.error = 'Video generation ' + card.status;
+  }
+}
+function paintCreateCard(card) {
+  let node = chatEl.querySelector('[data-create-card="' + card.id + '"]');
+  if (!node) {
+    node = document.createElement('div');
+    node.className = 'msg assistant create-card';
+    node.dataset.createCard = card.id;
+    chatEl.append(node);
+  }
+  node.innerHTML = '';
+  node.append(div('msg-text', card.prompt));
+  if (card.mode === 'image') {
+    if (card.images && card.images.length) {
+      for (const url of card.images) {
+        const img = document.createElement('img');
+        img.className = 'msg-img create-img';
+        img.src = url;
+        img.alt = card.prompt || 'Generated image';
+        node.append(img);
+      }
+    } else if (card.status) {
+      node.append(div('create-status sheet-note', card.status));
+    }
+  } else if (card.mode === 'video') {
+    if (card.videoUrl) {
+      const video = document.createElement('video');
+      video.className = 'create-video';
+      video.controls = true;
+      video.src = card.videoUrl;
+      video.setAttribute('playsinline', '');
+      node.append(video);
+    } else if (card.status) {
+      node.append(div('create-status sheet-note', 'Status: ' + card.status));
+    }
+  } else if (card.mode === 'audio') {
+    if (card.audioUrl) {
+      const audio = document.createElement('audio');
+      audio.className = 'create-audio';
+      audio.controls = true;
+      audio.src = card.audioUrl;
+      node.append(audio);
+    } else if (card.status) {
+      node.append(div('create-status sheet-note', card.status));
+    }
+  }
+  if (card.error) node.append(div('create-status sheet-note err', card.error));
+}
+function isUnauthorizedErr(e) {
+  return !!e && (e.unauthorized || e.status === 401 || (TAURI && isAuthError(e)));
+}
+async function generateImageRequest(modelId, prompt) {
+  if (TAURI) return invoke('generate_image', { model: modelId, prompt });
+  return postJson('/api/images', { model: modelId, prompt });
+}
+async function generateVideoRequest(modelId, prompt) {
+  if (TAURI) return invoke('generate_video', { model: modelId, prompt });
+  return postJson('/api/videos', { model: modelId, prompt });
+}
+async function videoStatusRequest(id) {
+  if (TAURI) return invoke('video_status', { id });
+  return fetchJson('/api/videos/' + encodeURIComponent(id));
+}
+async function speechAudioRequest(text, modelId) {
+  if (TAURI) return invoke('speak', { input: text, ...(modelId ? { model: modelId } : {}) });
+  return postJson('/api/speech', { input: text, ...(modelId ? { model: modelId } : {}) });
+}
+function scheduleVideoPoll(card, id, seq) {
+  createPollTimer = setTimeout(async () => {
+    createPollTimer = null;
+    if (seq !== createSeq) return;
+    try {
+      const st = await videoStatusRequest(id);
+      if (seq !== createSeq) return;
+      applyVideoStatus(card, st);
+      if (card.status === 'completed' && !card.videoUrl) card.error = 'No video URL returned';
+      paintCreateCard(card);
+      if (stick) scrollDown();
+      if (CreateLib.isTerminalVideoStatus(card.status)) {
+        finishCreate();
+        if (card.status !== 'completed' || card.error) {
+          notice('Video ' + card.status + (card.error ? ': ' + card.error : ''));
+        }
+      } else {
+        scheduleVideoPoll(card, id, seq);
+      }
+    } catch (e) {
+      if (seq !== createSeq) return;
+      card.status = 'failed';
+      card.error = (e && e.message) || String(e);
+      paintCreateCard(card);
+      finishCreate();
+      if (isUnauthorizedErr(e)) showToken(loadMeta);
+      else notice('Video failed: ' + card.error);
+    }
+  }, 5000);
+}
+async function sendCreate() {
+  const text = input.value.trim();
+  if (!text) return;
+  const modeNow = mode;
+  const modelId = activeModelId(modeNow);
+  if (!modelId) {
+    openSheet('Models', 'models');
+    return;
+  }
+  input.value = '';
+  autoGrow();
+  if (createPollTimer) {
+    clearTimeout(createPollTimer);
+    createPollTimer = null;
+  }
+  createSeq++;
+  const seq = createSeq;
+  const card = {
+    id: 'c' + (++createCardSeq),
+    mode: modeNow,
+    prompt: text,
+    status: modeNow === 'image' ? 'Generating image…' : modeNow === 'video' ? 'Submitting video…' : 'Generating audio…',
+    images: [],
+    videoUrl: '',
+    audioUrl: '',
+    error: '',
+  };
+  createResults.push(card);
+  paintCreateCard(card);
+  scrollDown();
+  createRunning = true;
+  setStreaming(true);
+  let keepBusy = false;
+  try {
+    if (modeNow === 'image') {
+      const payload = await generateImageRequest(modelId, text);
+      if (seq !== createSeq) return;
+      const urls = CreateLib.imageUrls(payload);
+      if (!urls.length) throw new Error('no image returned');
+      card.images = urls;
+      card.status = '';
+      paintCreateCard(card);
+      if (stick) scrollDown();
+    } else if (modeNow === 'video') {
+      const payload = await generateVideoRequest(modelId, text);
+      if (seq !== createSeq) return;
+      applyVideoStatus(card, payload);
+      if (!payload || !payload.id) throw new Error('no video id returned');
+      const vid = String(payload.id);
+      if (CreateLib.isTerminalVideoStatus(card.status)) {
+        if (card.status === 'completed' && !card.videoUrl) card.error = 'No video URL returned';
+        paintCreateCard(card);
+        if (card.status !== 'completed' || card.error) {
+          notice('Video ' + card.status + (card.error ? ': ' + card.error : ''));
+        }
+      } else {
+        paintCreateCard(card);
+        keepBusy = true;
+        scheduleVideoPoll(card, vid, seq);
+      }
+    } else if (modeNow === 'audio') {
+      const payload = await speechAudioRequest(text, modelId);
+      if (seq !== createSeq) return;
+      const url = AudioLib.audioDataUrl(payload && payload.audio_base64, payload && payload.content_type);
+      if (!url) throw new Error('no audio returned');
+      card.audioUrl = url;
+      card.status = '';
+      paintCreateCard(card);
+      if (stick) scrollDown();
+    }
+  } catch (e) {
+    if (seq !== createSeq) return;
+    card.status = '';
+    card.error = (e && e.message) || String(e);
+    paintCreateCard(card);
+    if (isUnauthorizedErr(e)) showToken(loadMeta);
+    else notice(CreateLib.label(modeNow) + ' generation failed: ' + card.error);
+  } finally {
+    if (!keepBusy && seq === createSeq) finishCreate();
+  }
+}
+
 function renderCredit(k) {
   const chip = $('#credit');
   chip.textContent = '$' + Number(k.usage_daily || 0).toFixed(2) + ' today';
@@ -385,6 +743,7 @@ function syncHeader() {
   syncOfflineBanner();
 }
 function syncModelsUi() {
+  if (mode === 'audio') ensureModeSelection('audio');
   syncHeader();
   if (sheet.open && sheetMode === 'models') fillSheet();
 }
@@ -638,6 +997,28 @@ function renderChatBudget(body) {
 function fillSheet() {
   const body = $('#sheetBody');
   body.innerHTML = '';
+  if (sheetMode === 'mode') {
+    for (const m of CreateLib.MODES) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'row' + (m.id === mode ? ' selected' : '');
+      if (m.id === mode) b.setAttribute('aria-current', 'true');
+      const top = document.createElement('div');
+      top.className = 'row-top';
+      const name = document.createElement('span');
+      name.className = 'name';
+      name.textContent = m.label;
+      top.append(name);
+      b.append(top, div('row-sub', m.description));
+      b.onclick = () => selectMode(m.id);
+      body.append(b);
+    }
+    return;
+  }
+  if (sheetMode === 'models' && mode !== 'chat') {
+    fillCreateModelSheet(body);
+    return;
+  }
   if (sheetMode === 'models') {
     if ((meta.modelsStatus === 'loading' || meta.modelsStatus === 'idle') && !models.length) {
       body.append(div('sheet-note', 'Loading models…'));
@@ -743,7 +1124,8 @@ function fillSheet() {
       b.append(top, div('row-sub', m.id), div('row-sub', priceLabel(m)), badges);
       const choose = () => {
         if (!chatMutable()) return;
-        model = m.id; save(); setModelLabel(); sheet.close();
+        setActiveModel(mode, m.id);
+        sheet.close();
       };
       b.onclick = choose;
       activateOnKey(b, choose);
@@ -2518,6 +2900,7 @@ function newChat() {
   pendingImages = [];
   pendingFiles = [];
   pendingGen++;
+  createResults = [];
   renderPending();
   save();
   render();
@@ -2569,6 +2952,7 @@ function hideToken() {
 }
 function stopStream() {
   if (!streaming) return;
+  cancelCreate();
   if (cancelStream) cancelStream();
   if (TAURI) for (const id of activeStreamIds) invoke('cancel_chat', { streamId: id }).catch(() => {});
   else for (const a of abortControllers) a.abort();
@@ -2604,9 +2988,11 @@ const debouncedSearch = UtilLib.debounce(fillSheet, 120);
 const debouncedSave = UtilLib.debounce(save, 300);
 $('#search').addEventListener('input', debouncedSearch);
 $('#modelBtn').onclick = () => {
-  if (meta.modelsStatus === 'error') loadMeta();
+  if (mode === 'chat' && meta.modelsStatus === 'error') loadMeta();
+  if (mode === 'image' || mode === 'video') loadCreateModels(mode);
   openSheet('Models', 'models');
 };
+$('#modeBtn').onclick = () => openSheet('Mode', 'mode');
 $('#chatsBtn').onclick = () => openSheet('Chats', 'chats');
 
 // ---- image attachments ----
@@ -2930,7 +3316,12 @@ async function runTarget(reqModel, payload, params, sessionId, tools, routing, m
 }
 
 async function send() {
-  if (streaming) return;
+  if (streaming) {
+    if (mode === 'chat') return;
+    if (createRunning) cancelCreate();
+    else return;
+  }
+  if (mode !== 'chat') return sendCreate();
   const text = input.value.trim();
   if (!text && !pendingImages.length && !pendingFiles.length) return;
   if (!model) { openSheet('Models', 'models'); return; }
@@ -3373,6 +3764,7 @@ window.addEventListener('online', () => {
 render();
 syncHeader();
 applyMode();
+syncCreateModeUi();
 if (TAURI && window.__TAURI__.event && typeof window.__TAURI__.event.listen === 'function') {
   window.__TAURI__.event.listen('share-target://share', () => { pullPendingShare(); }).catch(() => {});
 }

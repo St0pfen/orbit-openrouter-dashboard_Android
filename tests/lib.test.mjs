@@ -6,7 +6,7 @@ import path from 'node:path';
 
 const require = createRequire(import.meta.url);
 const here = path.dirname(fileURLToPath(import.meta.url));
-const { A11yLib, ActivityLib, AudioLib, BackLib, BudgetLib, CacheLib, ChatCostLib, ChatLib, CompareLib, EndpointLib, ExportLib, FormatLib, FreeQuotaLib, ImageLib, LockLib, LogLib, MDLib, MetaLib, ModelLib, NativeLib, OptionsLib, RateLib, RoutingLib, ShareLib, SseLib, StorageLib, StreamLib, TextFileLib, UsageLib, UtilLib, convCost, fileToPromptBlock, isTextFile } = require(path.join(here, '..', 'web', 'lib.js'));
+const { A11yLib, ActivityLib, AudioLib, BackLib, BudgetLib, CacheLib, ChatCostLib, ChatLib, CompareLib, CreateLib, EndpointLib, ExportLib, FormatLib, FreeQuotaLib, ImageLib, LockLib, LogLib, MDLib, MetaLib, ModelLib, NativeLib, OptionsLib, RateLib, RoutingLib, ShareLib, SseLib, StorageLib, StreamLib, TextFileLib, UsageLib, UtilLib, convCost, fileToPromptBlock, isTextFile } = require(path.join(here, '..', 'web', 'lib.js'));
 
 // ---- MDLib.parse ----
 
@@ -2732,6 +2732,79 @@ test('fileToPromptBlock: truncates long content with a notice marker', () => {
   assert.match(block, /truncated/i);
   assert.ok(block.length < long.length + 200);
   assert.ok(block.includes('x'.repeat(TextFileLib.MAX_CHARS)));
+});
+
+// ---- CreateLib ----
+
+test('CreateLib: modes, labels, placeholders and chat-only flag', () => {
+  assert.deepEqual(CreateLib.MODES.map((m) => m.id), ['chat', 'image', 'video', 'audio']);
+  assert.equal(CreateLib.label('chat'), 'Chat');
+  assert.equal(CreateLib.label('image'), 'Image');
+  assert.equal(CreateLib.label('video'), 'Video');
+  assert.equal(CreateLib.label('audio'), 'Audio');
+  assert.equal(CreateLib.placeholder('chat'), 'Message…');
+  assert.equal(CreateLib.placeholder('image'), 'Describe the image…');
+  assert.equal(CreateLib.placeholder('video'), 'Describe the video…');
+  assert.match(CreateLib.placeholder('audio'), /text/i);
+  assert.equal(CreateLib.isChat('chat'), true);
+  assert.equal(CreateLib.isChat('image'), false);
+  assert.equal(CreateLib.mode('bogus').id, 'chat');
+});
+
+test('CreateLib.imageUrls: normalizes backend images and upstream data fallback', () => {
+  assert.deepEqual(CreateLib.imageUrls({ images: ['https://a.example/1.png', ' data:image/png;base64,QUJD ', ''] }), [
+    'https://a.example/1.png',
+    'data:image/png;base64,QUJD',
+  ]);
+  assert.deepEqual(
+    CreateLib.imageUrls({ data: [{ url: 'https://b.example/2.jpg' }, { b64_json: 'QUJD' }, { url: '' }, {}] }),
+    ['https://b.example/2.jpg', 'data:image/png;base64,QUJD']
+  );
+  assert.deepEqual(CreateLib.imageUrls(null), []);
+  assert.deepEqual(CreateLib.imageUrls({ images: [] }), []);
+});
+
+test('CreateLib.isTerminalVideoStatus: only completed/failed/cancelled/expired are terminal', () => {
+  for (const s of ['queued', 'in_progress', 'processing', 'pending', '', null]) {
+    assert.equal(CreateLib.isTerminalVideoStatus(s), false, String(s));
+  }
+  for (const s of ['completed', 'failed', 'cancelled', 'expired', 'COMPLETED']) {
+    assert.equal(CreateLib.isTerminalVideoStatus(s), true, String(s));
+  }
+});
+
+test('CreateLib.audioModels: filters output_modalities audio and falls back to default TTS', () => {
+  const list = [
+    { id: 'm/chat', name: 'Chat', output_modalities: ['text'] },
+    { id: 'm/tts', name: 'TTS', description: 'speech', output_modalities: ['text', 'audio'], extra: 1 },
+    { id: 'm/tts2', output_modalities: ['audio'] },
+    { id: 'm/none' },
+    null,
+  ];
+  const out = CreateLib.audioModels(list);
+  assert.deepEqual(out, [
+    { id: 'm/tts', name: 'TTS', description: 'speech' },
+    { id: 'm/tts2', name: 'm/tts2', description: '' },
+  ]);
+  const fallback = CreateLib.audioModels([{ id: 'm/chat', output_modalities: ['text'] }]);
+  assert.equal(fallback.length, 1);
+  assert.equal(fallback[0].id, CreateLib.DEFAULT_TTS_MODEL);
+  assert.equal(CreateLib.DEFAULT_TTS_MODEL, 'openai/gpt-4o-mini-tts');
+  assert.equal(CreateLib.audioModels([])[0].id, CreateLib.DEFAULT_TTS_MODEL);
+});
+
+test('CreateLib.filterModels/effectiveModel: search and valid selection picker', () => {
+  const list = [
+    { id: 'img/one', name: 'One', description: 'cats' },
+    { id: 'img/two', name: 'Two', description: 'dogs' },
+  ];
+  assert.deepEqual(CreateLib.filterModels(list, 'dog').map((m) => m.id), ['img/two']);
+  assert.deepEqual(CreateLib.filterModels(list, 'IMG/O').map((m) => m.id), ['img/one']);
+  assert.deepEqual(CreateLib.filterModels(list, '').map((m) => m.id), ['img/one', 'img/two']);
+  assert.equal(CreateLib.effectiveModel(list, 'img/two'), 'img/two');
+  assert.equal(CreateLib.effectiveModel(list, 'missing'), 'img/one');
+  assert.equal(CreateLib.effectiveModel(list, ''), 'img/one');
+  assert.equal(CreateLib.effectiveModel([], 'x'), '');
 });
 
 test('TextFileLib.planSelection: separates images, caps at 3 and rejects oversized text', () => {

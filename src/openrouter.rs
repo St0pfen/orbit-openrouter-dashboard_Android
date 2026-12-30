@@ -38,6 +38,7 @@ pub fn trim_models(v: &Value) -> Vec<Value> {
                         "completion": price(m, "completion"),
                         "request": price(m, "request"),
                         "input_modalities": m["architecture"]["input_modalities"].as_array().cloned().unwrap_or_default(),
+                        "output_modalities": m["architecture"]["output_modalities"].as_array().cloned().unwrap_or_default(),
                     });
                     if let Some(params) = m.get("supported_parameters").filter(|v| v.is_array()) {
                         out["supported_parameters"] = params.clone();
@@ -47,6 +48,132 @@ pub fn trim_models(v: &Value) -> Vec<Value> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn trim_media_models(v: &Value) -> Vec<Value> {
+    v["data"]
+        .as_array()
+        .map(|models| {
+            models
+                .iter()
+                .map(|m| {
+                    json!({
+                        "id": m["id"],
+                        "name": m["name"],
+                        "description": m["description"],
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Image model list from GET /images/models.
+pub fn trim_image_models(v: &Value) -> Vec<Value> {
+    trim_media_models(v)
+}
+
+/// Video model list from GET /videos/models.
+pub fn trim_video_models(v: &Value) -> Vec<Value> {
+    trim_media_models(v)
+}
+
+fn media_request_body(model: &str, prompt: &str) -> Option<Value> {
+    let model = model.trim();
+    let prompt = prompt.trim();
+    if model.is_empty() || prompt.is_empty() {
+        return None;
+    }
+    Some(json!({"model": model, "prompt": prompt}))
+}
+
+/// Build the upstream POST /images body.
+pub fn image_request_body(model: &str, prompt: &str) -> Option<Value> {
+    media_request_body(model, prompt)
+}
+
+/// Build the upstream POST /videos body.
+pub fn video_request_body(model: &str, prompt: &str) -> Option<Value> {
+    media_request_body(model, prompt)
+}
+
+/// Image results from POST /images: url or b64_json normalized to image URLs.
+pub fn trim_images(v: &Value) -> Vec<String> {
+    let Some(items) = v["data"].as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        if let Some(url) = item["url"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            out.push(url.to_string());
+        } else if let Some(b64) = item["b64_json"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            out.push(format!("data:image/png;base64,{b64}"));
+        }
+    }
+    out
+}
+
+/// Video submit response trimmed to the fields the UI needs.
+pub fn trim_video_submit(v: &Value) -> Value {
+    json!({"id": v["id"], "status": v["status"]})
+}
+
+/// Video status response trimmed to {status, video_url?, error?}.
+pub fn trim_video_status(v: &Value) -> Value {
+    let status = v["status"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+    let mut out = json!({"status": status});
+    if status == "completed" {
+        if let Some(url) = v["unsigned_urls"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out["video_url"] = json!(url);
+        }
+    }
+    let err = v["error"]
+        .as_str()
+        .or_else(|| v["error"]["message"].as_str())
+        .or_else(|| v["message"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(e) = err {
+        out["error"] = json!(e);
+    }
+    out
+}
+
+/// Accept an upstream polling_url only when it lives under the configured
+/// OpenRouter origin + /videos/ prefix; returns the relative upstream path.
+pub fn video_polling_path(v: &Value, base_url: &str) -> Option<String> {
+    let raw = v["polling_url"].as_str()?.trim();
+    let base = base_url.trim_end_matches('/');
+    let prefix = format!("{base}/videos/");
+    let rest = raw.strip_prefix(&prefix)?;
+    if rest.is_empty()
+        || rest.starts_with('/')
+        || rest.contains("..")
+        || rest.contains("//")
+        || rest.chars().any(|c| c.is_whitespace() || c == '\\')
+    {
+        return None;
+    }
+    Some(format!("/videos/{rest}"))
+}
+
+/// Upstream path for GET /videos/{id}; rejects empty or unsafe ids.
+pub fn video_status_path(id: &str) -> Option<String> {
+    let id = id.trim();
+    if id.is_empty()
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return None;
+    }
+    Some(format!("/videos/{id}"))
 }
 
 /// Credit info reduced to what the header chip and account card show.
@@ -509,7 +636,7 @@ mod tests {
                 "id": "m/one", "name": "Model One", "description": "desc",
                 "context_length": 128000,
                 "pricing": {"prompt": "0.000001", "completion": "0.000002", "request": "0", "image": "0"},
-                "architecture": {"input_modalities": ["text", "image"]},
+                "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["text"]},
                 "top_provider": {"context_length": 128000}
             }
         ]});
@@ -519,7 +646,7 @@ mod tests {
             vec![json!({
                 "id": "m/one", "name": "Model One", "context_length": 128000,
                 "prompt": 0.000001, "completion": 0.000002, "request": 0.0,
-                "input_modalities": ["text", "image"]
+                "input_modalities": ["text", "image"], "output_modalities": ["text"]
             })]
         );
     }
@@ -888,6 +1015,121 @@ mod tests {
             speech_request_body("Hi", Some("elevenlabs/eleven-v3"), Some("george")).unwrap()["voice"],
             json!("george")
         );
+    }
+
+    #[test]
+    fn builds_image_and_video_request_bodies() {
+        assert_eq!(
+            image_request_body("img/one", "  a cat  "),
+            Some(json!({"model": "img/one", "prompt": "a cat"}))
+        );
+        assert_eq!(image_request_body("img/one", "   "), None);
+        assert_eq!(image_request_body("  ", "a cat"), None);
+        assert_eq!(
+            video_request_body("vid/one", " a clip "),
+            Some(json!({"model": "vid/one", "prompt": "a clip"}))
+        );
+        assert_eq!(video_request_body("vid/one", ""), None);
+        assert_eq!(video_request_body("", "a clip"), None);
+    }
+
+    #[test]
+    fn trims_image_and_video_models_to_three_fields() {
+        let models = json!({"data": [
+            {"id": "img/one", "name": "Img One", "description": "desc", "extra": "ignored"},
+            {"id": "img/two", "name": "Img Two"}
+        ]});
+        assert_eq!(
+            trim_image_models(&models),
+            vec![
+                json!({"id": "img/one", "name": "Img One", "description": "desc"}),
+                json!({"id": "img/two", "name": "Img Two", "description": null})
+            ]
+        );
+        assert_eq!(
+            trim_video_models(&models),
+            trim_image_models(&models)
+        );
+        assert!(trim_image_models(&json!({"data": []})).is_empty());
+        assert!(trim_video_models(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn trims_image_urls_and_converts_b64_fallback() {
+        let upstream = json!({"data": [
+            {"url": "https://cdn.example/a.png"},
+            {"b64_json": "QUJD"},
+            {"url": ""},
+            {},
+            {"url": "https://cdn.example/b.jpg", "b64_json": "ignored"}
+        ]});
+        assert_eq!(
+            trim_images(&upstream),
+            vec![
+                "https://cdn.example/a.png".to_string(),
+                "data:image/png;base64,QUJD".to_string(),
+                "https://cdn.example/b.jpg".to_string()
+            ]
+        );
+        assert!(trim_images(&json!({"data": null})).is_empty());
+        assert!(trim_images(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn trims_video_submit_and_status_with_polling_origin_allowlist() {
+        assert_eq!(
+            trim_video_submit(&json!({
+                "id": "vid_123", "status": "queued", "polling_url": "https://openrouter.ai/api/v1/videos/vid_123",
+                "extra": "ignored"
+            })),
+            json!({"id": "vid_123", "status": "queued"})
+        );
+        assert_eq!(
+            trim_video_status(&json!({"status": "in_progress", "id": "vid_123"})),
+            json!({"status": "in_progress"})
+        );
+        assert_eq!(
+            trim_video_status(&json!({
+                "status": "completed", "unsigned_urls": ["https://cdn.example/v.mp4"], "extra": 1
+            })),
+            json!({"status": "completed", "video_url": "https://cdn.example/v.mp4"})
+        );
+        let failed = trim_video_status(&json!({"status": "failed", "error": {"message": "boom"}}));
+        assert_eq!(failed["status"], json!("failed"));
+        assert_eq!(failed["error"], json!("boom"));
+
+        let base = "https://openrouter.ai/api/v1";
+        assert_eq!(
+            video_polling_path(&json!({"polling_url": "https://openrouter.ai/api/v1/videos/vid_123"}), base).as_deref(),
+            Some("/videos/vid_123")
+        );
+        assert_eq!(
+            video_polling_path(&json!({"polling_url": "https://openrouter.ai/api/v1/videos/vid_123"}), "https://openrouter.ai/api/v1/").as_deref(),
+            Some("/videos/vid_123")
+        );
+        assert_eq!(video_polling_path(&json!({"polling_url": "https://evil.example/api/v1/videos/vid_123"}), base), None);
+        assert_eq!(video_polling_path(&json!({"polling_url": "http://openrouter.ai/api/v1/videos/vid_123"}), base), None);
+        assert_eq!(video_polling_path(&json!({"polling_url": "https://openrouter.ai/api/v1/videos/../keys"}), base), None);
+        assert_eq!(video_polling_path(&json!({"polling_url": "https://openrouter.ai/api/v1/models"}), base), None);
+        assert_eq!(video_polling_path(&json!({}), base), None);
+    }
+
+    #[test]
+    fn trim_models_includes_output_modalities() {
+        let upstream = json!({"data": [
+            {
+                "id": "m/tts", "name": "TTS", "context_length": 10,
+                "pricing": {"prompt": "0", "completion": "0", "request": "0"},
+                "architecture": {"input_modalities": ["text"], "output_modalities": ["text", "audio"]}
+            },
+            {
+                "id": "m/plain", "name": "Plain",
+                "architecture": {"input_modalities": ["text"]}
+            }
+        ]});
+        let out = trim_models(&upstream);
+        assert_eq!(out[0]["output_modalities"], json!(["text", "audio"]));
+        assert_eq!(out[1]["output_modalities"], json!([]));
     }
 
     #[test]
