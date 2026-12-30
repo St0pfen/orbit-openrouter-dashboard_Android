@@ -87,6 +87,9 @@ async fn mock_chat(State(()): State<()>, h: HeaderMap, Json(body): Json<Value>) 
         }))
         .into_response();
     }
+    if body["model"] == "check-provider" {
+        return Json(json!({ "provider": body["provider"] })).into_response();
+    }
     if body["model"] == "check-opts" {
         return Json(json!({
             "temperature": body["temperature"],
@@ -824,4 +827,52 @@ async fn oversized_upstream_json_get_is_rejected() {
     assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
     let v = body_json(resp).await;
     assert!(v["error"].as_str().unwrap().contains("too large"), "{v}");
+}
+
+
+#[tokio::test]
+async fn chat_forwards_provider_routing() {
+    let app = test_app().await;
+    let provider = json!({
+        "sort": "price",
+        "only": ["openai", "anthropic"],
+        "allow_fallbacks": false,
+        "data_collection": "deny",
+        "zdr": true,
+        "max_price": {"prompt": 2.0, "completion": 2.0}
+    });
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/chat")
+        .header("x-access-token", TOKEN)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "model": "check-provider",
+                "messages": [{"role": "user", "content": "hi"}],
+                "provider": provider
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_json(resp).await, json!({ "provider": provider }));
+
+    let plain = Request::builder()
+        .method("POST")
+        .uri("/api/chat")
+        .header("x-access-token", TOKEN)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "model": "check-provider",
+                "messages": [{"role": "user", "content": "hi"}]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let resp = app.oneshot(plain).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_json(resp).await, json!({ "provider": null }));
 }

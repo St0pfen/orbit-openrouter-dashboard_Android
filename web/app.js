@@ -1669,6 +1669,113 @@ function renderOptions(body) {
   grid.append(effortWrap);
   body.append(grid);
 
+  // --- Provider routing (per chat) ---
+  body.append(div('section-title', 'Provider routing'));
+  const routingRaw = () => (c && c.routing && typeof c.routing === 'object' ? c.routing : {});
+  const routingHint = div('sheet-note routing-summary');
+  const paintRoutingHint = () => {
+    const res = RoutingLib.validate(routingRaw());
+    if (res.errors.length) {
+      routingHint.textContent = 'Routing: ' + res.errors[0];
+      routingHint.classList.add('err');
+      return;
+    }
+    routingHint.classList.remove('err');
+    routingHint.textContent = RoutingLib.summary(routingRaw()) || 'No provider routing active.';
+  };
+  const setRouting = (key, value) => {
+    c.routing = { ...routingRaw() };
+    if (value === '' || value == null) delete c.routing[key];
+    else c.routing[key] = value;
+    if (!Object.keys(c.routing).length) delete c.routing;
+    paintRoutingHint();
+  };
+  const routingGrid = div('opt-grid');
+  const sortWrap = document.createElement('label');
+  sortWrap.className = 'opt-field';
+  sortWrap.append(div('opt-label', 'Sort providers'));
+  const sortSel = document.createElement('select');
+  sortSel.className = 'opt-input';
+  sortSel.setAttribute('aria-label', 'Sort providers');
+  for (const val of ['', ...RoutingLib.SORTS]) {
+    const o = document.createElement('option');
+    o.value = val;
+    o.textContent = val ? val[0].toUpperCase() + val.slice(1) : 'Default';
+    sortSel.append(o);
+  }
+  sortSel.value = routingRaw().sort || '';
+  sortSel.onchange = () => {
+    if (!chatMutable()) { sortSel.value = routingRaw().sort || ''; return; }
+    setRouting('sort', sortSel.value);
+    save();
+  };
+  sortWrap.append(sortSel);
+  routingGrid.append(sortWrap);
+
+  const textRoutingField = (key, label, placeholder, type) => {
+    const wrap = document.createElement('label');
+    wrap.className = 'opt-field';
+    wrap.append(div('opt-label', label));
+    const inp = document.createElement('input');
+    inp.type = type || 'text';
+    inp.className = 'opt-input';
+    inp.placeholder = placeholder;
+    inp.autocomplete = 'off';
+    if (type === 'number') inp.inputMode = 'decimal';
+    inp.setAttribute('aria-label', label);
+    const current = routingRaw()[key];
+    inp.value = current == null ? '' : String(current);
+    inp.oninput = () => {
+      if (!chatMutable()) { inp.value = routingRaw()[key] == null ? '' : String(routingRaw()[key]); return; }
+      setRouting(key, inp.value.trim());
+      debouncedSave();
+    };
+    wrap.append(inp);
+    return wrap;
+  };
+  routingGrid.append(textRoutingField('only', 'Only providers', 'openai, anthropic'));
+  routingGrid.append(textRoutingField('ignore', 'Ignore providers', 'deepinfra, together'));
+  routingGrid.append(textRoutingField('max_price', 'Max price (USD / M)', 'optional', 'number'));
+  body.append(routingGrid);
+
+  const routingToggles = div('opt-actions');
+  const toggleRouting = (key, label, checked, onToggle) => {
+    const wrap = document.createElement('label');
+    wrap.className = 'opt-check';
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.checked = checked;
+    box.setAttribute('aria-label', label);
+    box.onchange = () => {
+      if (!chatMutable()) { box.checked = checked; return; }
+      onToggle(box.checked);
+      save();
+    };
+    wrap.append(box, document.createTextNode(' ' + label));
+    return wrap;
+  };
+  routingToggles.append(toggleRouting(
+    'allow_fallbacks',
+    'Allow fallbacks',
+    routingRaw().allow_fallbacks !== false,
+    (on) => setRouting('allow_fallbacks', on)
+  ));
+  routingToggles.append(toggleRouting(
+    'data_collection',
+    'Deny data collection',
+    routingRaw().data_collection === 'deny',
+    (on) => setRouting('data_collection', on ? 'deny' : '')
+  ));
+  routingToggles.append(toggleRouting(
+    'zdr',
+    'Zero data retention (ZDR)',
+    routingRaw().zdr === true,
+    (on) => setRouting('zdr', on ? true : '')
+  ));
+  body.append(routingToggles);
+  paintRoutingHint();
+  body.append(routingHint);
+
   // --- Prompt snippets ---
   body.append(div('section-title', 'Prompt snippets'));
   const q = document.createElement('input');
@@ -2061,6 +2168,7 @@ async function send() {
         }
         else if (ev.type === 'error') streamErr = streamErr || new Error(ev.message || 'stream error');
       };
+      const routing = RoutingLib.buildProvider(c.routing);
       await invoke('chat', {
         model: reqModel,
         messages: payload,
@@ -2068,21 +2176,25 @@ async function send() {
         tools,
         streamId: activeStream,
         onEvent: ch,
+        provider: routing,
         ...OptionsLib.tauriArgs(params),
       });
       if (streamErr) throw streamErr;
     } else {
+      const routing = RoutingLib.buildProvider(c.routing);
+      const bodyBase = ChatLib.toolRequestBody({
+        ...params,
+        model: reqModel,
+        messages: payload,
+        stream: true,
+        stream_options: { include_usage: true },
+        session_id: sessionId,
+      }, webEnabled());
+      if (routing) bodyBase.provider = routing;
       const res = await fetch('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...hdr() },
-        body: JSON.stringify(ChatLib.toolRequestBody({
-          ...params,
-          model: reqModel,
-          messages: payload,
-          stream: true,
-          stream_options: { include_usage: true },
-          session_id: sessionId,
-        }, webEnabled())),
+        body: JSON.stringify(bodyBase),
         signal: abort.signal,
       });
       if (res.status === 401) { const err = new Error('unauthorized'); err.unauthorized = true; throw err; }

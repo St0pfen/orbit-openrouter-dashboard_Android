@@ -879,6 +879,9 @@ dialog::backdrop {
 }
 .opt-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .opt-label { font-size: 12px; color: var(--muted); }
+.opt-check { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; padding: 0 4px; font-size: 14px; }
+.opt-check input { width: 20px; height: 20px; accent-color: var(--accent, currentColor); }
+.routing-summary { padding: 0 10px 8px; }
 .opt-search { width: calc(100% - 16px); margin: 2px 8px 8px; }
 .snippet-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; cursor: pointer; }
 .snippet-body { flex: 1; min-width: 0; }
