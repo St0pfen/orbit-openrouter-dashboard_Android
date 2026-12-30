@@ -24,8 +24,8 @@ let freeQuotaEvents = StorageLib.safeParseArray(localStorage.getItem(FREEQ_KEY))
 let sysProfiles = StorageLib.safeParseArray(localStorage.getItem(SYS_KEY));
 let snippets = StorageLib.safeParseArray(localStorage.getItem(PROMPTS_KEY));
 let editingSysId = null, snippetQuery = '', snippetDraft = null;
-let pendingImages = [], pendingGen = 0, imageInflight = 0;
-let modelFilter = 'all', modelSort = 'name';
+let pendingImages = [], pendingFiles = [], pendingGen = 0, imageInflight = 0, textFileInflight = 0;
+let modelFilter = 'all', modelSort = 'name', chatSort = 'recent';
 let curId = localStorage.getItem(CUR_KEY), model = localStorage.getItem(MODEL_KEY) || '';
 let webSearch = localStorage.getItem(WEB_KEY) === '1';
 let abort = null, streaming = false, afterToken = null, sheetMode = '';
@@ -492,11 +492,13 @@ function openSheet(title, mode) {
 function renderChatBudget(body) {
   const c = convs.find((x) => x.id === curId);
   if (!c) return;
-  const spent = BudgetLib.chatSpend(c.messages);
+  const stats = ChatCostLib.convCost(c);
+  const spent = stats.cost;
   const lim = Number(c.budget);
   const has = Number.isFinite(lim) && lim > 0;
   const card = div('account-card chat-budget-card');
   card.append(div('section-title', 'Chat budget'));
+  card.append(div('kv-line', `${money(spent, 4)} · ${stats.tokens} tokens · ${stats.answers} answers`));
   card.append(div(
     'kv-line',
     has
@@ -724,20 +726,37 @@ function renderChats(body) {
     return;
   }
   const q = $('#search').value;
-  const list = ChatLib.sortChats(ChatLib.filterChats(convs, q));
-  if (!list.length) {
+  const filtered = ChatLib.filterChats(convs, q);
+  if (!filtered.length) {
     body.append(div('sheet-note', 'No matching chats.'));
     return;
   }
+  const toolbar = div('model-filters');
+  const sortBtn = document.createElement('button');
+  sortBtn.type = 'button';
+  sortBtn.className = 'chip sort-toggle';
+  sortBtn.textContent = 'Sort: ' + (chatSort === 'cost' ? 'Cost' : 'Recent');
+  sortBtn.setAttribute('aria-pressed', String(chatSort === 'cost'));
+  sortBtn.onclick = () => {
+    chatSort = chatSort === 'cost' ? 'recent' : 'cost';
+    fillSheet();
+  };
+  toolbar.append(sortBtn);
+  body.append(toolbar);
+  const list = chatSort === 'cost'
+    ? ChatCostLib.sortByCost(filtered)
+    : ChatLib.sortChats(filtered);
   for (const c of list) {
     const title = ChatLib.chatTitle(c);
     const count = Array.isArray(c.messages) ? c.messages.length : 0;
+    const stats = ChatCostLib.convCost(c);
     const row = div('row chat-row' + (c.id === curId ? ' selected' : ''));
     row.setAttribute('role', 'button');
     row.tabIndex = 0;
     if (c.id === curId) row.setAttribute('aria-current', 'true');
     const main = div('chat-main');
-    main.append(div('name', title), div('row-sub', count + ' messages'));
+    const sub = count + ' messages · ' + money(stats.cost, 4) + ' · ' + stats.tokens + ' tokens · ' + stats.answers + ' answers';
+    main.append(div('name', title), div('row-sub', sub));
     const actions = div('chat-actions');
     const pin = document.createElement('button');
     pin.type = 'button';
@@ -1492,6 +1511,9 @@ function insertSnippet(text) {
 
 function renderOptions(body) {
   const c = cur();
+  const stats = ChatCostLib.convCost(c);
+  body.append(div('section-title', 'Chat cost'));
+  body.append(div('kv-line', `${money(stats.cost, 4)} · ${stats.tokens} tokens · ${stats.answers} answers`));
   // --- System prompt profiles ---
   body.append(div('section-title', 'System prompt'));
   const sel = document.createElement('select');
@@ -1768,6 +1790,7 @@ function newChat() {
   curId = c.id;
   renamingId = null;
   pendingImages = [];
+  pendingFiles = [];
   pendingGen++;
   renderPending();
   save();
@@ -1864,7 +1887,7 @@ $('#chatsBtn').onclick = () => openSheet('Chats', 'chats');
 function renderPending() {
   const el = $('#pending');
   el.textContent = '';
-  el.hidden = pendingImages.length === 0;
+  el.hidden = pendingImages.length === 0 && pendingFiles.length === 0;
   pendingImages.forEach((url, i) => {
     const wrap = div('thumb');
     const img = document.createElement('img');
@@ -1878,6 +1901,29 @@ function renderPending() {
     rm.onclick = () => { pendingImages.splice(i, 1); renderPending(); };
     wrap.append(img, rm);
     el.append(wrap);
+  });
+  pendingFiles.forEach((f, i) => {
+    const wrap = div('file-chip');
+    wrap.title = f.name;
+    const name = document.createElement('span');
+    name.className = 'file-chip-name';
+    name.textContent = f.name;
+    const rm = document.createElement('button');
+    rm.className = 'thumb-remove';
+    rm.textContent = '✕';
+    rm.setAttribute('aria-label', 'Remove file ' + f.name);
+    rm.onclick = () => { pendingFiles.splice(i, 1); renderPending(); };
+    wrap.append(name, rm);
+    el.append(wrap);
+  });
+}
+function readTextFile(file) {
+  if (file && typeof file.text === 'function') return file.text();
+  return new Promise((resolve, reject) => {
+    const fr = new FileReader();
+    fr.onerror = () => reject(fr.error || new Error('read failed'));
+    fr.onload = () => resolve(String(fr.result == null ? '' : fr.result));
+    fr.readAsText(file);
   });
 }
 const IMAGE_MAX_DIM = 1568;
@@ -1943,10 +1989,32 @@ $('#fileInput').addEventListener('change', async (e) => {
   const files = Array.from(e.target.files || []);
   e.target.value = '';
   const gen0 = pendingGen;
+  const messages = [];
+  const textPlan = TextFileLib.planSelection(files, pendingFiles.length + textFileInflight);
+  for (const r of textPlan.rejected) messages.push(r.message);
+  if (textPlan.skipped > 0) {
+    messages.push(`Up to ${TextFileLib.MAX_FILES} files allowed — ${textPlan.skipped} not added.`);
+  }
+  textFileInflight += textPlan.accepted.length;
+  for (const f of textPlan.accepted) {
+    try {
+      const text = await readTextFile(f);
+      if (gen0 === pendingGen && pendingFiles.length < TextFileLib.MAX_FILES) {
+        pendingFiles.push({ name: (f && f.name) || 'file', text });
+      }
+    } catch (err) {
+      const name = (f && f.name) || 'file';
+      messages.push(`${name} could not be read as text.`);
+    } finally {
+      textFileInflight--;
+      renderPending();
+    }
+  }
+  if (gen0 !== pendingGen) return;
   // Count attached images plus in-flight decodes so concurrent selections
   // cannot overshoot the image quota.
-  const plan = ImageLib.planSelection(files, pendingImages.length + imageInflight);
-  const messages = plan.rejected.map((r) => r.message);
+  const plan = ImageLib.planSelection(textPlan.rest, pendingImages.length + imageInflight);
+  for (const r of plan.rejected) messages.push(r.message);
   if (plan.skipped > 0) {
     messages.push(`Up to ${ImageLib.MAX_IMAGES} images allowed — ${plan.skipped} not added.`);
   }
@@ -2006,20 +2074,29 @@ function chatMutable() {
 async function send() {
   if (streaming) return;
   const text = input.value.trim();
-  if (!text && !pendingImages.length) return;
+  if (!text && !pendingImages.length && !pendingFiles.length) return;
   if (!model) { openSheet('Models', 'models'); return; }
   const reqModel = model;
-  const convId = curId;
+  let convId = curId;
   recordFreeRequest(reqModel);
   input.value = '';
   autoGrow();
   const images = pendingImages.slice();
+  const files = pendingFiles.slice();
   const draft = { text, images };
-  const content = ModelLib.userContent(text, images);
+  const blocks = files.map((f) => TextFileLib.fileToPromptBlock(f));
+  const truncated = files.filter((f) => TextFileLib.truncateText(f.text).truncated);
+  const promptText = blocks.length ? [text, ...blocks].filter((s) => s).join('\n\n') : text;
+  const content = ModelLib.userContent(promptText, images);
   pendingImages = [];
+  pendingFiles = [];
   pendingGen++;
   renderPending();
+  if (truncated.length) {
+    notice('Truncated ' + truncated.map((f) => f.name).join(', ') + ' to ' + TextFileLib.MAX_CHARS + ' characters.');
+  }
   const c = cur();
+  if (!convId) convId = c.id;
   c.updatedAt = Date.now();
   const chatSpentBefore = BudgetLib.chatSpend(c.messages);
   c.messages.push({ role: 'user', content });
@@ -2126,6 +2203,7 @@ async function send() {
       const restored = StreamLib.restoreDraft({ text: input.value, images: pendingImages }, draft);
       input.value = restored.text;
       pendingImages = restored.images;
+      if (!pendingFiles.length && files.length) pendingFiles = files.slice();
       autoGrow();
       renderPending();
       showToken(send);
@@ -2168,6 +2246,7 @@ async function send() {
         addLog({
           id: streamGenId,
           ts: Date.now(),
+          ...(convId ? { convId } : {}),
           model: reqModel,
           prompt: ModelLib.contentText(content),
           reply: msg.content,

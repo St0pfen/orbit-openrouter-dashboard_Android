@@ -6,7 +6,7 @@ import path from 'node:path';
 
 const require = createRequire(import.meta.url);
 const here = path.dirname(fileURLToPath(import.meta.url));
-const { A11yLib, ActivityLib, BackLib, BudgetLib, ChatLib, EndpointLib, FormatLib, FreeQuotaLib, ImageLib, LogLib, MDLib, MetaLib, ModelLib, OptionsLib, RateLib, SseLib, StorageLib, StreamLib, UsageLib, UtilLib } = require(path.join(here, '..', 'web', 'lib.js'));
+const { A11yLib, ActivityLib, BackLib, BudgetLib, ChatCostLib, ChatLib, EndpointLib, FormatLib, FreeQuotaLib, ImageLib, LogLib, MDLib, MetaLib, ModelLib, OptionsLib, RateLib, SseLib, StorageLib, StreamLib, TextFileLib, UsageLib, UtilLib, convCost, isTextFile, fileToPromptBlock } = require(path.join(here, '..', 'web', 'lib.js'));
 
 // ---- MDLib.parse ----
 
@@ -2020,4 +2020,104 @@ test('parseLine: delta annotations are surfaced', () => {
   assert.deepEqual(ev.annotations, [
     { type: 'url_citation', url_citation: { url: 'https://example.com', title: 'Example' } },
   ]);
+});
+
+// ---- ChatCostLib / convCost ----
+
+test('convCost: sums assistant usage.cost, tokens and counts answers', () => {
+  const conv = {
+    messages: [
+      { role: 'user', content: 'hi' },
+      { role: 'assistant', content: 'a', usage: { cost: 0.0123, total_tokens: 120 } },
+      { role: 'user', content: 'again' },
+      { role: 'assistant', content: 'b', usage: { cost: 0.0077, prompt_tokens: 30, completion_tokens: 20 } },
+    ],
+  };
+  assert.deepEqual(ChatCostLib.convCost(conv), { cost: 0.02, tokens: 170, answers: 2 });
+  assert.deepEqual(convCost(conv), ChatCostLib.convCost(conv));
+});
+
+test('convCost: ignores non-assistant usage, invalid values and legacy shapes', () => {
+  assert.deepEqual(convCost([
+    { role: 'user', usage: { cost: 5, total_tokens: 100 } },
+    { role: 'assistant' },
+    { role: 'assistant', usage: { cost: 'x', total_tokens: 'bad' } },
+    { role: 'assistant', usage: { cost: 0.5, total_tokens: 10 } },
+    null,
+  ]), { cost: 0.5, tokens: 10, answers: 3 });
+  assert.deepEqual(convCost([]), { cost: 0, tokens: 0, answers: 0 });
+  assert.deepEqual(convCost(null), { cost: 0, tokens: 0, answers: 0 });
+  assert.deepEqual(convCost({}), { cost: 0, tokens: 0, answers: 0 });
+});
+
+test('ChatCostLib.sortByCost: pinned first, then cost descending, stable ties', () => {
+  const mk = (id, cost, updatedAt, pinned) => ({
+    id, updatedAt, pinned: !!pinned,
+    messages: [{ role: 'assistant', usage: { cost } }],
+  });
+  const input = [mk('low', 0.01, 100), mk('high', 1, 50), mk('pin', 0.02, 10, true), mk('tie', 1, 60)];
+  const inputIds = input.map((c) => c.id);
+  const out = ChatCostLib.sortByCost(input);
+  assert.deepEqual(out.map((c) => c.id), ['pin', 'tie', 'high', 'low']);
+  assert.deepEqual(input.map((c) => c.id), inputIds);
+  assert.deepEqual(ChatCostLib.sortByCost(null), []);
+});
+
+// ---- TextFileLib / isTextFile / fileToPromptBlock ----
+
+const textFile = (name, size, type) => ({ name, size, type: type === undefined ? 'text/plain' : type });
+
+test('isTextFile: accepts text/code extensions under 200 KB', () => {
+  for (const name of ['a.txt', 'README.MD', 'data.csv', 'conf.json', 'x.js', 'app.py', 'main.rs', 't.ts', 'Dockerfile', 'Makefile', '.env']) {
+    assert.equal(isTextFile(textFile(name, 1024)), true, name);
+  }
+  assert.equal(TextFileLib.MAX_FILES, 3);
+  assert.equal(TextFileLib.MAX_BYTES, 200 * 1024);
+  assert.equal(isTextFile(textFile('edge.txt', TextFileLib.MAX_BYTES)), true);
+});
+
+test('isTextFile: rejects oversized, binary and missing files', () => {
+  assert.equal(isTextFile(textFile('big.txt', TextFileLib.MAX_BYTES + 1)), false);
+  assert.equal(isTextFile(textFile('pic.png', 10, 'image/png')), false);
+  assert.equal(isTextFile(textFile('doc.pdf', 10, 'application/pdf')), false);
+  assert.equal(isTextFile(textFile('noext', 10, '')), false);
+  assert.equal(isTextFile(textFile('fake.txt', 10, 'image/png')), false);
+  assert.equal(isTextFile(null), false);
+});
+
+test('fileToPromptBlock: renders filename, language fence and content', () => {
+  const block = fileToPromptBlock({ name: 'main.rs', text: 'fn main() {}' });
+  assert.match(block, /main\.rs/);
+  assert.match(block, /```rust\nfn main\(\) \{\}\n```/);
+});
+
+test('fileToPromptBlock: escapes content containing backtick fences', () => {
+  const block = fileToPromptBlock({ name: 'doc.md', text: 'before\n```js\nx\n```\nafter' });
+  assert.match(block, /````markdown\nbefore\n```js\nx\n```\nafter\n````/);
+});
+
+test('fileToPromptBlock: truncates long content with a notice marker', () => {
+  const long = 'x'.repeat(TextFileLib.MAX_CHARS + 100);
+  const block = fileToPromptBlock({ name: 'big.txt', text: long });
+  assert.match(block, /truncated/i);
+  assert.ok(block.length < long.length + 200);
+  assert.ok(block.includes('x'.repeat(TextFileLib.MAX_CHARS)));
+});
+
+test('TextFileLib.planSelection: separates images, caps at 3 and rejects oversized text', () => {
+  const files = [
+    textFile('a.txt', 10),
+    textFile('b.py', 10),
+    textFile('huge.md', TextFileLib.MAX_BYTES + 1),
+    textFile('c.json', 10),
+    textFile('d.csv', 10),
+    imgFile('pic.png', 10),
+  ];
+  const plan = TextFileLib.planSelection(files, 1);
+  assert.deepEqual(plan.accepted.map((f) => f.name), ['a.txt', 'b.py']);
+  assert.equal(plan.skipped, 2);
+  assert.deepEqual(plan.rejected.map((r) => r.name), ['huge.md']);
+  assert.deepEqual(plan.rest.map((f) => f.name), ['pic.png']);
+  const empty = TextFileLib.planSelection(null, 0);
+  assert.deepEqual(empty, { accepted: [], rejected: [], skipped: 0, rest: [] });
 });
