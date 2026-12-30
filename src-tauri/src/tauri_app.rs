@@ -1,35 +1,47 @@
 use crate::keystore::{clear_key as remove_key_file, read_key, validate_key, write_key};
-use crate::stream_logic::{error_message, pump, StreamEvent};
+use crate::stream_logic::{error_message, pump, CancelToken, StreamEvent};
 use futures_util::StreamExt;
 use openrouter_mobile::openrouter::{
     trim_activity, trim_credits, trim_generation, trim_key, trim_models,
 };
+use openrouter_mobile::{REQUEST_TIMEOUT, STREAM_HANDSHAKE_TIMEOUT};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tauri::ipc::Channel;
 use tauri::{Manager, State};
 
 const DEFAULT_BASE_URL: &str = "https://openrouter.ai/api/v1";
 
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub struct AppState {
+    /// JSON requests, bounded by REQUEST_TIMEOUT.
     client: reqwest::Client,
+    /// SSE chat streams: no total timeout, handshake bounded at send().
+    stream_client: reqwest::Client,
     base_url: String,
     key_path: PathBuf,
     mgmt_key_path: PathBuf,
-    cancels: Mutex<HashMap<u32, Arc<AtomicBool>>>,
+    cancels: Mutex<HashMap<u32, Arc<CancelToken>>>,
 }
 
 impl AppState {
     fn new(key_path: PathBuf, mgmt_key_path: PathBuf) -> Self {
         let client = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(10))
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT)
+            .build()
+            .expect("http client");
+        let stream_client = reqwest::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
             .build()
             .expect("http client");
         Self {
             client,
+            stream_client,
             base_url: DEFAULT_BASE_URL.to_string(),
             key_path,
             mgmt_key_path,
@@ -42,8 +54,18 @@ impl AppState {
     }
 
     fn request(&self, method: reqwest::Method, path: &str, key: &str) -> reqwest::RequestBuilder {
-        self.client
-            .request(method, format!("{}{}", self.base_url, path))
+        Self::request_with(&self.client, &self.base_url, method, path, key)
+    }
+
+    fn request_with(
+        client: &reqwest::Client,
+        base_url: &str,
+        method: reqwest::Method,
+        path: &str,
+        key: &str,
+    ) -> reqwest::RequestBuilder {
+        client
+            .request(method, format!("{}{}", base_url, path))
             .bearer_auth(key)
             .header("X-OpenRouter-Title", "Orbit")
             .header("X-OpenRouter-App-Visibility", "hidden")
@@ -191,30 +213,54 @@ async fn chat(
     if let Some(m) = max_tokens {
         body["max_tokens"] = json!(m);
     }
-    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel = Arc::new(CancelToken::new());
     state
         .cancels
         .lock()
         .unwrap()
         .insert(stream_id, cancel.clone());
-    let result = chat_stream(&state, &key, &body, &cancel, on_event).await;
-    state.cancels.lock().unwrap().remove(&stream_id);
-    result
+    let _guard = CancelGuard {
+        cancels: &state.cancels,
+        stream_id,
+    };
+    chat_stream(&state, &key, &body, &cancel, on_event).await
+}
+
+/// Removes the stream's cancel token when the chat command returns, even on
+/// early return or task cancellation.
+struct CancelGuard<'a> {
+    cancels: &'a Mutex<HashMap<u32, Arc<CancelToken>>>,
+    stream_id: u32,
+}
+
+impl Drop for CancelGuard<'_> {
+    fn drop(&mut self) {
+        self.cancels.lock().unwrap().remove(&self.stream_id);
+    }
 }
 
 async fn chat_stream(
     state: &AppState,
     key: &str,
     body: &Value,
-    cancel: &AtomicBool,
+    cancel: &CancelToken,
     on_event: Channel<StreamEvent>,
 ) -> Result<(), String> {
-    let resp = state
-        .request(reqwest::Method::POST, "/chat/completions", key)
+    let resp = tokio::time::timeout(
+        STREAM_HANDSHAKE_TIMEOUT,
+        AppState::request_with(
+            &state.stream_client,
+            &state.base_url,
+            reqwest::Method::POST,
+            "/chat/completions",
+            key,
+        )
         .json(body)
-        .send()
-        .await
-        .map_err(|e| format!("upstream request failed: {e}"))?;
+        .send(),
+    )
+    .await
+    .map_err(|_| "upstream request timed out".to_string())?
+    .map_err(|e| format!("upstream request failed: {e}"))?;
     if !resp.status().is_success() {
         let status = resp.status().as_u16();
         let text = resp.text().await.unwrap_or_default();
@@ -229,8 +275,8 @@ async fn chat_stream(
 
 #[tauri::command]
 fn cancel_chat(state: State<AppState>, stream_id: u32) {
-    if let Some(flag) = state.cancels.lock().unwrap().get(&stream_id) {
-        flag.store(true, Ordering::Relaxed);
+    if let Some(token) = state.cancels.lock().unwrap().get(&stream_id) {
+        token.cancel();
     }
 }
 
