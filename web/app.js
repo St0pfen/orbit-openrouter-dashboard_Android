@@ -72,7 +72,37 @@ function paint(d, m) {
   if (u.cost != null) parts.push('$' + Number(u.cost).toFixed(4));
   d.querySelector('.meta').textContent = parts.filter(Boolean).join(' · ');
 }
-function scrollDown() { chatEl.scrollTop = chatEl.scrollHeight; }
+function scrollDown() { chatEl.scrollTop = chatEl.scrollHeight; stick = true; }
+// Track whether the user is near the bottom; auto-scroll only while they are.
+let stick = true;
+chatEl.addEventListener('scroll', () => {
+  stick = UtilLib.nearBottom(chatEl.scrollTop, chatEl.clientHeight, chatEl.scrollHeight, 60);
+}, { passive: true });
+
+// Coalesce streamed deltas into at most one paint (and scroll) per frame.
+let paintRaf = 0, paintMsg = null, paintNode = null;
+function cancelPaint() {
+  if (paintRaf) cancelAnimationFrame(paintRaf);
+  paintRaf = 0;
+  paintMsg = null;
+  paintNode = null;
+}
+function flushPaint() {
+  if (paintRaf) cancelAnimationFrame(paintRaf);
+  paintRaf = 0;
+  const m = paintMsg, n = paintNode;
+  paintMsg = paintNode = null;
+  if (m && n) {
+    paint(n, m);
+    if (stick) scrollDown();
+  }
+}
+function schedulePaint(msg, node) {
+  paintMsg = msg;
+  paintNode = node;
+  if (paintRaf) return;
+  paintRaf = requestAnimationFrame(flushPaint);
+}
 function render() {
   chatEl.innerHTML = '';
   for (const m of cur().messages) chatEl.append(bubbleEl(m));
@@ -183,6 +213,7 @@ function openSheet(title, mode) {
   search.hidden = mode !== 'models' && mode !== 'logs';
   search.placeholder = mode === 'logs' ? 'Search logs…' : 'Search models…';
   search.value = '';
+  debouncedSearch.cancel();
   if (mode === 'activity') lastActivityRows = null;
   fillSheet();
   if (!sheet.open) sheet.showModal();
@@ -222,7 +253,14 @@ function fillSheet() {
       star.className = 'star' + (isFav ? ' on' : '');
       star.textContent = isFav ? '★' : '☆';
       star.setAttribute('aria-label', 'Favourite');
-      star.onclick = (e) => { e.stopPropagation(); toggleFav(m.id); fillSheet(); };
+      star.onclick = (e) => {
+        e.stopPropagation();
+        toggleFav(m.id);
+        const on = favs.includes(m.id);
+        star.className = 'star' + (on ? ' on' : '');
+        star.textContent = on ? '★' : '☆';
+        if (modelFilter === 'fav' && !on) b.remove();
+      };
       top.append(name, ctx, star);
       const badges = document.createElement('div');
       badges.className = 'badges';
@@ -648,7 +686,8 @@ function newChat() {
 }
 $('#sheetClose').onclick = () => sheet.close();
 sheet.addEventListener('click', (e) => { if (e.target === sheet) sheet.close(); });
-$('#search').addEventListener('input', fillSheet);
+const debouncedSearch = UtilLib.debounce(fillSheet, 120);
+$('#search').addEventListener('input', debouncedSearch);
 $('#modelBtn').onclick = () => openSheet('Models', 'models');
 $('#chatsBtn').onclick = () => openSheet('Chats', 'chats');
 
@@ -722,12 +761,12 @@ async function errorText(res) {
   }
 }
 function applyDelta(msg, node, content, reasoning) {
-  if (reasoning) { msg.reasoning += reasoning; paint(node, msg); }
-  if (content) { msg.content += content; paint(node, msg); }
-  scrollDown();
+  if (reasoning) msg.reasoning += reasoning;
+  if (content) msg.content += content;
+  if (reasoning || content) schedulePaint(msg, node);
 }
 function applyFinish(msg, node, usage) {
-  if (usage) { msg.usage = usage; paint(node, msg); }
+  if (usage) { msg.usage = usage; schedulePaint(msg, node); }
 }
 function setStreaming(on) {
   streaming = on;
@@ -827,13 +866,16 @@ async function send() {
   } finally {
     abort = null;
     cancelStream = null;
+    cancelPaint();
     msg.streaming = false;
     setStreaming(false);
     if (!failed) {
       const hasContent = !!(msg.content || msg.reasoning);
       if (!msg.content && !msg.reasoning) msg.content = '(no content)';
       save();
-      render();
+      // Repaint the finished bubble in place so the scroll position is kept.
+      if (node.isConnected) paint(node, msg);
+      else render();
       refreshKey();
       if (!streamCancelled && hasContent) {
         addLog({

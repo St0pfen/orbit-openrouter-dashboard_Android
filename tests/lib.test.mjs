@@ -6,7 +6,7 @@ import path from 'node:path';
 
 const require = createRequire(import.meta.url);
 const here = path.dirname(fileURLToPath(import.meta.url));
-const { MDLib, ModelLib, ActivityLib, LogLib } = require(path.join(here, '..', 'web', 'lib.js'));
+const { MDLib, ModelLib, ActivityLib, LogLib, UtilLib } = require(path.join(here, '..', 'web', 'lib.js'));
 
 // ---- MDLib.parse ----
 
@@ -337,4 +337,62 @@ test('totals: counts entries and sums tokens and cost, ignoring null fields', ()
 test('totals: empty input yields zeros', () => {
   assert.deepEqual(LogLib.totals([]), { count: 0, tokens: 0, cost: 0 });
   assert.deepEqual(LogLib.totals(null), { count: 0, tokens: 0, cost: 0 });
+});
+
+// ---- UtilLib.nearBottom ----
+
+test('nearBottom: true when scrolled to the bottom', () => {
+  assert.equal(UtilLib.nearBottom(900, 100, 1000), true);
+});
+
+test('nearBottom: true within threshold and false beyond it', () => {
+  // distance = 1000 - 900 - 100 = 0; scroll up 60px => distance 60
+  assert.equal(UtilLib.nearBottom(840, 100, 1000, 60), true);
+  // scroll up 61px => distance 61
+  assert.equal(UtilLib.nearBottom(839, 100, 1000, 60), false);
+  // default threshold is 60
+  assert.equal(UtilLib.nearBottom(840, 100, 1000), true);
+  assert.equal(UtilLib.nearBottom(800, 100, 1000), false);
+});
+
+test('nearBottom: short content is always near bottom', () => {
+  assert.equal(UtilLib.nearBottom(0, 500, 200, 60), true);
+});
+
+// ---- UtilLib.debounce ----
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+test('debounce: collapses rapid calls into one with the last arguments and this', async () => {
+  const calls = [];
+  const obj = {
+    fn: UtilLib.debounce(function (v) { calls.push({ self: this, v }); }, 15),
+  };
+  obj.fn('a');
+  obj.fn('b');
+  obj.fn('c');
+  assert.equal(calls.length, 0);
+  await sleep(40);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].v, 'c');
+  assert.equal(calls[0].self, obj);
+});
+
+test('debounce: fires again after the quiet period', async () => {
+  const calls = [];
+  const fn = UtilLib.debounce((v) => calls.push(v), 10);
+  fn(1);
+  await sleep(30);
+  fn(2);
+  await sleep(30);
+  assert.deepEqual(calls, [1, 2]);
+});
+
+test('debounce: cancel drops a pending call', async () => {
+  const calls = [];
+  const fn = UtilLib.debounce((v) => calls.push(v), 15);
+  fn('x');
+  fn.cancel();
+  await sleep(40);
+  assert.deepEqual(calls, []);
 });
