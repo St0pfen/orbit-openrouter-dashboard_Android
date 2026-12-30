@@ -522,6 +522,33 @@ dialog::backdrop {
   overflow-wrap: anywhere;
 }
 .sheet-note.err { color: var(--err); }
+.sheet-note.cached-note { color: var(--err); font-weight: 600; }
+.offline-banner {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border: 1px solid var(--glass-border);
+  border-radius: 10px;
+  background-color: var(--glass);
+  color: var(--err);
+  font-size: 13px;
+  font-weight: 600;
+}
+.offline-banner[hidden] { display: none; }
+.offline-retry {
+  padding: 2px 10px;
+  min-height: 28px;
+  border: 1px solid var(--control-border);
+  border-radius: 8px;
+  background: var(--glass);
+  color: var(--accent);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
 .notice {
   position: fixed;
   left: 50%;

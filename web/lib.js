@@ -742,6 +742,79 @@ const StorageLib = {
   },
 };
 
+const CacheLib = {
+  // Persist a value with a fetchedAt timestamp for offline fallback.
+  // Never throws; returns false when storage rejects the write or data is missing.
+  cacheSet(storage, key, data, now) {
+    if (!storage || typeof storage.setItem !== 'function' || data === undefined) return false;
+    const t = now == null ? Date.now() : Number(now);
+    if (!Number.isFinite(t)) return false;
+    let raw;
+    try {
+      raw = JSON.stringify({ v: data, fetchedAt: t });
+    } catch {
+      return false;
+    }
+    return StorageLib.write(storage, key, raw);
+  },
+
+  // Read a cached value. Corrupt or wrong-shaped entries yield null.
+  // stale is true when age >= ttlMs; data is still returned so callers can
+  // show it with an explicit cached/stale indicator.
+  cacheGet(storage, key, now, ttlMs) {
+    if (!storage || typeof storage.getItem !== 'function') return null;
+    let raw;
+    try {
+      raw = storage.getItem(key);
+    } catch {
+      return null;
+    }
+    if (typeof raw !== 'string' || !raw) return null;
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const fetchedAt = parsed.fetchedAt;
+    if (typeof fetchedAt !== 'number' || !Number.isFinite(fetchedAt)) return null;
+    if (!Object.prototype.hasOwnProperty.call(parsed, 'v') || parsed.v === undefined) return null;
+    const t = now == null ? Date.now() : Number(now);
+    const ageMs = Number.isFinite(t) ? Math.max(0, t - fetchedAt) : 0;
+    const ttl = Number(ttlMs);
+    const stale = Number.isFinite(ttl) && ttl > 0 ? ageMs >= ttl : false;
+    return { data: parsed.v, fetchedAt, stale, ageMs };
+  },
+
+  // Whitelist of non-secret key info fields safe to persist locally.
+  sanitizeKeyInfo(k) {
+    if (!k || typeof k !== 'object' || Array.isArray(k)) return null;
+    const fields = [
+      'label', 'usage_daily', 'usage_weekly', 'usage_monthly',
+      'limit', 'limit_remaining', 'limit_reset', 'expires_at',
+      'is_provisioning_key', 'is_management_key', 'is_free_tier',
+      'include_byok_in_limit', 'byok_usage_daily', 'byok_usage_weekly',
+      'byok_usage_monthly',
+    ];
+    const out = {};
+    for (const f of fields) {
+      if (Object.prototype.hasOwnProperty.call(k, f) && k[f] !== undefined) out[f] = k[f];
+    }
+    return out;
+  },
+
+  // Local HH:MM label for cached/stale indicators.
+  formatCachedTime(ts) {
+    const n = Number(ts);
+    if (ts == null || !Number.isFinite(n)) return '';
+    const d = new Date(n);
+    if (isNaN(d.getTime())) return '';
+    const p = (x) => String(x).padStart(2, '0');
+    return p(d.getHours()) + ':' + p(d.getMinutes());
+  },
+};
+
 const SseLib = {
   // Pull annotations from a stream chunk (delta, message or top-level).
   annotationsOf(ev) {
@@ -2194,6 +2267,7 @@ globalThis.ModelLib = ModelLib;
 globalThis.ActivityLib = ActivityLib;
 globalThis.LogLib = LogLib;
 globalThis.StorageLib = StorageLib;
+globalThis.CacheLib = CacheLib;
 globalThis.SseLib = SseLib;
 globalThis.BackLib = BackLib;
 globalThis.MetaLib = MetaLib;
@@ -2217,5 +2291,5 @@ globalThis.LockLib = LockLib;
 globalThis.CompareLib = CompareLib;
 globalThis.ExportLib = ExportLib;
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, A11yLib, StreamLib, RateLib, UtilLib, ChatLib, OptionsLib, RoutingLib, ImageLib, ShareLib, FormatLib, BudgetLib, FreeQuotaLib, UsageLib, EndpointLib, AudioLib, NativeLib, LockLib, CompareLib, ExportLib };
+  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, CacheLib, SseLib, BackLib, MetaLib, A11yLib, StreamLib, RateLib, UtilLib, ChatLib, OptionsLib, RoutingLib, ImageLib, ShareLib, FormatLib, BudgetLib, FreeQuotaLib, UsageLib, EndpointLib, AudioLib, NativeLib, LockLib, CompareLib, ExportLib };
 }

@@ -6,7 +6,7 @@ import path from 'node:path';
 
 const require = createRequire(import.meta.url);
 const here = path.dirname(fileURLToPath(import.meta.url));
-const { A11yLib, ActivityLib, AudioLib, BackLib, BudgetLib, ChatLib, CompareLib, EndpointLib, ExportLib, FormatLib, FreeQuotaLib, ImageLib, LockLib, LogLib, MDLib, MetaLib, ModelLib, NativeLib, OptionsLib, RateLib, RoutingLib, ShareLib, SseLib, StorageLib, StreamLib, UsageLib, UtilLib } = require(path.join(here, '..', 'web', 'lib.js'));
+const { A11yLib, ActivityLib, AudioLib, BackLib, BudgetLib, CacheLib, ChatLib, CompareLib, EndpointLib, ExportLib, FormatLib, FreeQuotaLib, ImageLib, LockLib, LogLib, MDLib, MetaLib, ModelLib, NativeLib, OptionsLib, RateLib, RoutingLib, ShareLib, SseLib, StorageLib, StreamLib, UsageLib, UtilLib } = require(path.join(here, '..', 'web', 'lib.js'));
 
 // ---- MDLib.parse ----
 
@@ -2289,6 +2289,17 @@ function fakeStorage(initial = {}) {
     getItem: (k) => (map.has(k) ? map.get(k) : null),
     setItem: (k, v) => map.set(k, String(v)),
     removeItem: (k) => map.delete(k),
+  };
+}
+
+// ---- CacheLib (offline read cache) ----
+
+function memStorage() {
+  const map = new Map();
+  return {
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => { map.set(k, String(v)); },
+    removeItem: (k) => { map.delete(k); },
     dump: () => Object.fromEntries(map),
   };
 }
@@ -2558,3 +2569,85 @@ test('toCsv: supports object rows with explicit columns and headers', () => {
   assert.equal(csv, "Date,Model,Cost USD,Requests\n2026-01-01,'=evil,0.25,2");
 });
 
+test('CacheLib.cacheSet/cacheGet: round-trips data with fetchedAt and fresh flag', () => {
+  const s = memStorage();
+  assert.equal(CacheLib.cacheSet(s, 'c', [{ id: 'a' }], 1000), true);
+  const hit = CacheLib.cacheGet(s, 'c', 1500, 1000);
+  assert.deepEqual(hit.data, [{ id: 'a' }]);
+  assert.equal(hit.fetchedAt, 1000);
+  assert.equal(hit.stale, false);
+  assert.equal(hit.ageMs, 500);
+});
+
+test('CacheLib.cacheGet: marks entries stale at/after ttl, still returns data', () => {
+  const s = memStorage();
+  CacheLib.cacheSet(s, 'c', { ok: 1 }, 1000);
+  assert.equal(CacheLib.cacheGet(s, 'c', 1999, 1000).stale, false);
+  assert.equal(CacheLib.cacheGet(s, 'c', 2000, 1000).stale, true);
+  const old = CacheLib.cacheGet(s, 'c', 999999, 1000);
+  assert.deepEqual(old.data, { ok: 1 });
+  assert.equal(old.stale, true);
+});
+
+test('CacheLib.cacheGet: missing, corrupt or wrong-shaped entries return null', () => {
+  const s = memStorage();
+  assert.equal(CacheLib.cacheGet(s, 'missing', 1000, 1000), null);
+  s.setItem('bad', '{broken');
+  assert.equal(CacheLib.cacheGet(s, 'bad', 1000, 1000), null);
+  s.setItem('noTime', JSON.stringify({ v: [1] }));
+  assert.equal(CacheLib.cacheGet(s, 'noTime', 1000, 1000), null);
+  s.setItem('badTime', JSON.stringify({ v: [1], fetchedAt: 'x' }));
+  assert.equal(CacheLib.cacheGet(s, 'badTime', 1000, 1000), null);
+  s.setItem('arr', JSON.stringify([1, 2]));
+  assert.equal(CacheLib.cacheGet(s, 'arr', 1000, 1000), null);
+});
+
+test('CacheLib.cacheSet: storage failures do not throw and return false', () => {
+  const boom = { setItem: () => { throw new Error('quota'); } };
+  assert.equal(CacheLib.cacheSet(boom, 'k', [1], 10), false);
+  assert.equal(CacheLib.cacheSet(null, 'k', [1], 10), false);
+  assert.equal(CacheLib.cacheSet(memStorage(), 'k', undefined, 10), false);
+});
+
+test('CacheLib.sanitizeKeyInfo: keeps safe usage fields and drops secrets', () => {
+  const clean = CacheLib.sanitizeKeyInfo({
+    label: 'my key',
+    usage_daily: 1.5,
+    usage_weekly: 2,
+    usage_monthly: 3,
+    limit: 10,
+    limit_remaining: 7,
+    limit_reset: 'monthly',
+    expires_at: null,
+    is_provisioning_key: false,
+    is_management_key: false,
+    is_free_tier: true,
+    include_byok_in_limit: false,
+    byok_usage_daily: 0.1,
+    // secrets and unknown fields must never be cached
+    key: 'sk-or-secret',
+    api_key: 'sk-or-secret',
+    token: 'secret-token',
+    hash: 'deadbeef',
+    name: 'internal-name',
+    nested: { secret: true },
+  });
+  assert.equal(clean.key, undefined);
+  assert.equal(clean.api_key, undefined);
+  assert.equal(clean.token, undefined);
+  assert.equal(clean.hash, undefined);
+  assert.equal(clean.name, undefined);
+  assert.equal(clean.nested, undefined);
+  assert.equal(clean.label, 'my key');
+  assert.equal(clean.usage_daily, 1.5);
+  assert.equal(clean.limit_remaining, 7);
+  assert.equal(CacheLib.sanitizeKeyInfo(null), null);
+  assert.equal(CacheLib.sanitizeKeyInfo('nope'), null);
+});
+
+test('CacheLib.formatCachedTime: HH:MM for a timestamp', () => {
+  const t = new Date(2026, 0, 2, 9, 5).getTime();
+  assert.match(CacheLib.formatCachedTime(t), /^\d{2}:\d{2}$/);
+  assert.equal(CacheLib.formatCachedTime(t), '09:05');
+  assert.equal(CacheLib.formatCachedTime(null), '');
+});
