@@ -77,6 +77,9 @@ async fn mock_chat(State(()): State<()>, h: HeaderMap, Json(body): Json<Value>) 
         )
             .into_response();
     }
+    if body["model"] == "check-session" {
+        return Json(json!({ "session_id": body["session_id"] })).into_response();
+    }
     if body["model"] == "check-max" {
         return Json(json!({
             "max_completion_tokens": body["max_completion_tokens"],
@@ -359,6 +362,30 @@ async fn chat_uses_max_completion_tokens_with_legacy_alias() {
             json!({"max_completion_tokens": 42, "max_tokens": null}),
             "{field}"
         );
+    }
+}
+
+#[tokio::test]
+async fn chat_forwards_session_id_and_omits_blank() {
+    let app = test_app().await;
+    for (input, expected) in [(json!("orbit-38b29a05"), json!("orbit-38b29a05")), (json!("   "), json!(null))] {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/chat")
+            .header("x-access-token", TOKEN)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "model": "check-session",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "session_id": input
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_json(resp).await, json!({ "session_id": expected }));
     }
 }
 

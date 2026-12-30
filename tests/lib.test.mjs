@@ -6,7 +6,7 @@ import path from 'node:path';
 
 const require = createRequire(import.meta.url);
 const here = path.dirname(fileURLToPath(import.meta.url));
-const { A11yLib, ActivityLib, BackLib, BudgetLib, ChatLib, FormatLib, FreeQuotaLib, ImageLib, LogLib, MDLib, MetaLib, ModelLib, RateLib, SseLib, StorageLib, StreamLib, UtilLib } = require(path.join(here, '..', 'web', 'lib.js'));
+const { A11yLib, ActivityLib, BackLib, BudgetLib, ChatLib, FormatLib, FreeQuotaLib, ImageLib, LogLib, MDLib, MetaLib, ModelLib, RateLib, SseLib, StorageLib, StreamLib, UsageLib, UtilLib } = require(path.join(here, '..', 'web', 'lib.js'));
 
 // ---- MDLib.parse ----
 
@@ -1721,4 +1721,65 @@ test('FreeQuotaLib.status: supports custom limits', () => {
   assert.equal(s.perMinute, 2);
   assert.equal(s.perDay, 5);
   assert.equal(s.minuteWarning, true);
+});
+
+// ---- UsageLib ----
+
+test('UsageLib.cacheHitRate: cached / prompt for flat and nested usage fields', () => {
+  assert.equal(UsageLib.cacheHitRate({ prompt_tokens: 100, cached_tokens: 25 }), 0.25);
+  assert.equal(UsageLib.cacheHitRate({ prompt_tokens: 200, prompt_tokens_details: { cached_tokens: 50 } }), 0.25);
+  assert.equal(UsageLib.cacheHitRate(30, 60), 0.5);
+  assert.equal(UsageLib.cacheHitRate({ prompt_tokens: 100, cached_tokens: 0 }), 0);
+  assert.equal(UsageLib.cacheHitRate({ prompt_tokens: 100 }), null);
+  assert.equal(UsageLib.cacheHitRate({ prompt_tokens: 0, cached_tokens: 5 }), null);
+  assert.equal(UsageLib.cacheHitRate(null), null);
+  assert.equal(UsageLib.cacheHitRate({ prompt_tokens: 10, cached_tokens: 20 }), 1);
+});
+
+test('UsageLib.tokensPerSec: completion tokens over elapsed seconds', () => {
+  assert.equal(UsageLib.tokensPerSec({ completion_tokens: 100 }, 2000), 50);
+  assert.equal(UsageLib.tokensPerSec({ completion_tokens: 60, total_tokens: 100 }, 1500), 40);
+  assert.equal(UsageLib.tokensPerSec({ total_tokens: 80 }, 2000), 40);
+  assert.equal(UsageLib.tokensPerSec(120, 1000), 120);
+  assert.equal(UsageLib.tokensPerSec({ completion_tokens: 0 }, 1000), 0);
+  assert.equal(UsageLib.tokensPerSec({ completion_tokens: 10 }, 0), null);
+  assert.equal(UsageLib.tokensPerSec({}, 1000), null);
+  assert.equal(UsageLib.tokensPerSec(null, 1000), null);
+});
+
+test('UsageLib.sessionIdFor: deterministic hashed conv id without raw data', () => {
+  assert.equal(UsageLib.sessionIdFor('abc123'), 'orbit-38b29a05');
+  assert.equal(UsageLib.sessionIdFor('conv-1'), 'orbit-a8fecafd');
+  assert.equal(UsageLib.sessionIdFor('abc123'), UsageLib.sessionIdFor('abc123'));
+  assert.notEqual(UsageLib.sessionIdFor('abc123'), UsageLib.sessionIdFor('abc124'));
+  assert.ok(!UsageLib.sessionIdFor('secret-conv').includes('secret-conv'));
+  assert.equal(UsageLib.sessionIdFor(''), '');
+  assert.equal(UsageLib.sessionIdFor(null), '');
+  assert.equal(UsageLib.sessionIdFor('  abc123  '), 'orbit-38b29a05');
+});
+
+test('UsageLib.reasoningShare and estimateCacheSavings guard missing fields', () => {
+  assert.equal(UsageLib.reasoningShare({ completion_tokens: 50, reasoning_tokens: 10 }), 0.2);
+  assert.equal(UsageLib.reasoningShare({ completion_tokens: 50, completion_tokens_details: { reasoning_tokens: 5 } }), 0.1);
+  assert.equal(UsageLib.reasoningShare({ completion_tokens: 0, reasoning_tokens: 5 }), null);
+  assert.equal(UsageLib.reasoningShare({ completion_tokens: 50 }), null);
+  const savings = UsageLib.estimateCacheSavings({ prompt_tokens: 1000, completion_tokens: 0, cached_tokens: 500, usage: 0.01 });
+  assert.ok(Math.abs(savings - 0.0025) < 1e-9);
+  assert.equal(UsageLib.estimateCacheSavings({ prompt_tokens: 1000, cached_tokens: 0, usage: 0.01 }), null);
+  assert.equal(UsageLib.estimateCacheSavings({ prompt_tokens: 1000, cached_tokens: 100, usage: 0 }), null);
+});
+
+test('UsageLib.numbers: extracts nested cached and reasoning tokens', () => {
+  assert.deepEqual(
+    UsageLib.numbers({
+      prompt_tokens: 100, completion_tokens: 40, total_tokens: 140,
+      prompt_tokens_details: { cached_tokens: 30 },
+      completion_tokens_details: { reasoning_tokens: 12 },
+    }),
+    { prompt: 100, completion: 40, cached: 30, reasoning: 12, total: 140 }
+  );
+  assert.deepEqual(UsageLib.numbers({ cached_tokens: 7, reasoning_tokens: 3 }),
+    { prompt: null, completion: null, cached: 7, reasoning: 3, total: null });
+  assert.deepEqual(UsageLib.numbers(null),
+    { prompt: null, completion: null, cached: null, reasoning: null, total: null });
 });

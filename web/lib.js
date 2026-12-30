@@ -1170,6 +1170,105 @@ const FreeQuotaLib = {
   },
 };
 
+const UsageLib = {
+  // Normalize OpenRouter/OpenAI usage fields, accepting both flat keys and
+  // nested prompt/completion *_tokens_details objects. Missing values are null.
+  numbers(usage) {
+    const u = usage && typeof usage === 'object' ? usage : {};
+    const num = (v) => {
+      if (v == null || v === '') return null;
+      const n = Number(v);
+      return Number.isFinite(n) && n >= 0 ? n : null;
+    };
+    const pd = u.prompt_tokens_details && typeof u.prompt_tokens_details === 'object'
+      ? u.prompt_tokens_details : {};
+    const cd = u.completion_tokens_details && typeof u.completion_tokens_details === 'object'
+      ? u.completion_tokens_details : {};
+    const cachedRaw = u.cached_tokens != null ? u.cached_tokens : pd.cached_tokens;
+    const reasoningRaw = u.reasoning_tokens != null
+      ? u.reasoning_tokens
+      : (cd.reasoning_tokens != null ? cd.reasoning_tokens : u.reasoning);
+    return {
+      prompt: num(u.prompt_tokens),
+      completion: num(u.completion_tokens),
+      cached: num(cachedRaw),
+      reasoning: num(reasoningRaw),
+      total: num(u.total_tokens),
+    };
+  },
+
+  // Cached prompt share as a 0..1 fraction. Accepts a usage object or
+  // (cached, prompt). Returns null when the fields are missing or prompt <= 0.
+  cacheHitRate(usage, promptArg) {
+    let cached, prompt;
+    if (promptArg !== undefined || typeof usage === 'number' || typeof usage === 'string') {
+      cached = Number(usage);
+      prompt = Number(promptArg);
+    } else {
+      const n = UsageLib.numbers(usage);
+      cached = n.cached;
+      prompt = n.prompt;
+    }
+    if (cached == null || prompt == null || !Number.isFinite(cached) || !Number.isFinite(prompt) || prompt <= 0) {
+      return null;
+    }
+    return Math.max(0, Math.min(1, cached / prompt));
+  },
+
+  // Completion (or total, when completion is absent) tokens per second.
+  // Accepts a usage object or a raw token count plus elapsed milliseconds.
+  tokensPerSec(usage, ms) {
+    const elapsed = Number(ms);
+    if (!Number.isFinite(elapsed) || elapsed <= 0) return null;
+    let tokens;
+    if (usage && typeof usage === 'object') {
+      const n = UsageLib.numbers(usage);
+      tokens = n.completion != null ? n.completion : n.total;
+    } else if (usage != null && usage !== '') {
+      tokens = Number(usage);
+    } else {
+      tokens = null;
+    }
+    if (tokens == null || !Number.isFinite(tokens) || tokens < 0) return null;
+    return tokens * 1000 / elapsed;
+  },
+
+  // Share of completion tokens spent on reasoning, 0..1, or null if absent.
+  reasoningShare(usage) {
+    const n = UsageLib.numbers(usage);
+    if (n.reasoning == null || n.completion == null || n.completion <= 0) return null;
+    return Math.max(0, Math.min(1, n.reasoning / n.completion));
+  },
+
+  // Estimated cost saved by cached prompt tokens, using the blended cost per
+  // token and a cache discount assumption (default 50%).
+  estimateCacheSavings(usage, opts) {
+    const u = usage && typeof usage === 'object' ? usage : {};
+    const n = UsageLib.numbers(u);
+    const discount = opts && Number.isFinite(Number(opts.discount)) ? Number(opts.discount) : 0.5;
+    const cost = Number(u.usage != null ? u.usage : u.cost);
+    const tokens = (n.prompt != null || n.completion != null)
+      ? (Number(n.prompt || 0) + Number(n.completion || 0))
+      : (n.total != null ? Number(n.total) : null);
+    if (n.cached == null || n.cached <= 0 || tokens == null || tokens <= 0) return null;
+    if (!Number.isFinite(cost) || cost <= 0) return null;
+    return (cost / tokens) * n.cached * discount;
+  },
+
+  // Stable, opaque session id derived from a conversation id (FNV-1a 32-bit).
+  // No user data is exposed; matches session_id_for in Rust.
+  sessionIdFor(convId) {
+    const s = convId == null ? '' : String(convId).trim();
+    if (!s) return '';
+    let h = 2166136261;
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619) >>> 0;
+    }
+    return 'orbit-' + (h >>> 0).toString(16).padStart(8, '0');
+  },
+};
+
 const FormatLib = {
   money(v, digits) {
     if (v == null || v === '') return '—';
@@ -1262,6 +1361,7 @@ globalThis.ImageLib = ImageLib;
 globalThis.FormatLib = FormatLib;
 globalThis.BudgetLib = BudgetLib;
 globalThis.FreeQuotaLib = FreeQuotaLib;
+globalThis.UsageLib = UsageLib;
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, A11yLib, ChatLib, StreamLib, RateLib, UtilLib, ImageLib, FormatLib, BudgetLib, FreeQuotaLib };
+  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, A11yLib, ChatLib, StreamLib, RateLib, UtilLib, ImageLib, FormatLib, BudgetLib, FreeQuotaLib, UsageLib };
 }

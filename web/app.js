@@ -163,9 +163,19 @@ function paint(d, m) {
   if (m.streaming) body.textContent = m.content;
   else MDLib.render(body, m.content);
   const u = m.usage || {};
+  const n = UsageLib.numbers(m.usage);
   const parts = [m.model];
   if (u.total_tokens != null) parts.push(u.total_tokens + ' tok');
+  if (n.cached != null && n.cached > 0) parts.push(n.cached + ' cached');
+  if (n.reasoning != null && n.reasoning > 0) parts.push(n.reasoning + ' reasoning');
+  const hit = UsageLib.cacheHitRate(m.usage);
+  if (hit != null && n.cached > 0) parts.push(Math.round(hit * 100) + '% cache hit');
   if (u.cost != null) parts.push('$' + Number(u.cost).toFixed(4));
+  if (m.ms != null) {
+    const tps = UsageLib.tokensPerSec(m.usage, m.ms);
+    if (tps != null) parts.push(tps.toFixed(1) + ' tok/s');
+    parts.push(m.ms >= 1000 ? (m.ms / 1000).toFixed(1) + 's' : m.ms + ' ms');
+  }
   d.querySelector('.meta').textContent = parts.filter(Boolean).join(' · ');
 }
 function scrollDown() { chatEl.scrollTop = chatEl.scrollHeight; stick = true; }
@@ -1113,7 +1123,7 @@ function paintActivityList(list) {
   const agg = ActivityLib.aggregate(lastActivityRows || [], { days: activityDays, model: activityModel });
   list.append(div('activity-sum', activityDays + 'd · ' + agg.total.requests + ' req · ' + agg.total.tokens + ' tok · ' + money(agg.total.usage)));
   const grid = div('stat-grid');
-  for (const [label, val] of [
+  const cards = [
     ['Cost', money(agg.total.usage)],
     ['Requests', String(agg.total.requests)],
     ['Tokens', compactNum(agg.total.tokens)],
@@ -1122,12 +1132,26 @@ function paintActivityList(list) {
     ['Reasoning', compactNum(agg.total.reasoning_tokens)],
     ['Cached', compactNum(agg.total.cached_tokens)],
     ['Avg / req', money(agg.total.avg)],
-  ]) {
+  ];
+  const cacheRate = agg.total.cached_tokens > 0
+    ? UsageLib.cacheHitRate({ prompt_tokens: agg.total.prompt_tokens, cached_tokens: agg.total.cached_tokens })
+    : null;
+  if (cacheRate != null) cards.push(['Cache hit', Math.round(cacheRate * 100) + '%']);
+  const reasonShare = agg.total.reasoning_tokens > 0
+    ? UsageLib.reasoningShare({ completion_tokens: agg.total.completion_tokens, reasoning_tokens: agg.total.reasoning_tokens })
+    : null;
+  if (reasonShare != null) cards.push(['Reasoning share', Math.round(reasonShare * 100) + '%']);
+  const savings = UsageLib.estimateCacheSavings(agg.total);
+  if (savings != null) cards.push(['Est. cache savings', money(savings, 4)]);
+  for (const [label, val] of cards) {
     const card = div('stat');
     card.append(div('stat-val', val), div('stat-label', label));
     grid.append(card);
   }
   list.append(grid);
+  if (savings != null) {
+    list.append(div('sheet-note', 'Estimated cache savings assume a 50% discount on cached prompt tokens using blended token cost.'));
+  }
   if (!agg.days.length) {
     list.append(div('sheet-note', 'No activity in this range.'));
     return;
@@ -1259,9 +1283,23 @@ async function renderLogDetail(body, e) {
   if (e.reasoning) body.append(logSection('Reasoning', e.reasoning));
   const meta = [];
   if (e.cancelled) meta.push('cancelled');
-  if (e.tokens != null) meta.push(e.tokens + ' tok');
+  if (e.prompt_tokens != null || e.completion_tokens != null) {
+    if (e.prompt_tokens != null) meta.push('request ' + e.prompt_tokens + ' tok');
+    if (e.completion_tokens != null) meta.push('response ' + e.completion_tokens + ' tok');
+    if (e.cached_tokens != null && e.cached_tokens > 0) meta.push(e.cached_tokens + ' cached');
+    const hit = UsageLib.cacheHitRate(e);
+    if (hit != null && e.cached_tokens > 0) meta.push(Math.round(hit * 100) + '% cache hit');
+    if (e.reasoning_tokens != null && e.reasoning_tokens > 0) meta.push(e.reasoning_tokens + ' reasoning');
+    if (e.tokens != null) meta.push(e.tokens + ' total tok');
+  } else if (e.tokens != null) {
+    meta.push(e.tokens + ' tok');
+  }
   if (e.cost != null) meta.push(money(e.cost));
-  if (e.ms != null) meta.push(e.ms + ' ms');
+  if (e.ms != null) {
+    const tps = UsageLib.tokensPerSec(e, e.ms);
+    if (tps != null) meta.push(tps.toFixed(1) + ' tok/s');
+    meta.push(e.ms + ' ms');
+  }
   if (meta.length) body.append(logSection('Usage', meta.join(' · ')));
   const server = div('log-server');
   body.append(div('section-title', 'Server'), server);
@@ -1555,6 +1593,8 @@ async function send() {
   announce('start');
   let failed = false, streamCancelled = false, streamGenId = '';
   const startedAt = Date.now();
+  msg.startedAt = startedAt;
+  const sessionId = UsageLib.sessionIdFor(convId);
   cancelStream = () => { streamCancelled = true; };
   try {
     save();
@@ -1572,7 +1612,13 @@ async function send() {
         }
         else if (ev.type === 'error') streamErr = streamErr || new Error(ev.message || 'stream error');
       };
-      await invoke('chat', { model: reqModel, messages: payload, streamId: activeStream, onEvent: ch });
+      await invoke('chat', {
+        model: reqModel,
+        messages: payload,
+        sessionId,
+        streamId: activeStream,
+        onEvent: ch,
+      });
       if (streamErr) throw streamErr;
     } else {
       const res = await fetch('/api/chat', {
@@ -1583,6 +1629,7 @@ async function send() {
           messages: payload,
           stream: true,
           stream_options: { include_usage: true },
+          session_id: sessionId,
         }),
         signal: abort.signal,
       });
@@ -1640,6 +1687,7 @@ async function send() {
     cancelStream = null;
     cancelPaint();
     msg.streaming = false;
+    msg.ms = Date.now() - startedAt;
     setStreaming(false);
     announce(failed ? 'error' : streamCancelled ? 'stopped' : 'done');
     if (!failed) {
@@ -1663,6 +1711,7 @@ async function send() {
         }
       }
       if (shouldLog) {
+        const usageN = UsageLib.numbers(msg.usage);
         addLog({
           id: streamGenId,
           ts: Date.now(),
@@ -1671,6 +1720,10 @@ async function send() {
           reply: msg.content,
           reasoning: msg.reasoning,
           tokens: msg.usage && msg.usage.total_tokens != null ? msg.usage.total_tokens : null,
+          prompt_tokens: usageN.prompt,
+          completion_tokens: usageN.completion,
+          cached_tokens: usageN.cached,
+          reasoning_tokens: usageN.reasoning,
           cost: msg.usage && msg.usage.cost != null ? msg.usage.cost : null,
           ms: Date.now() - startedAt,
           ...(streamCancelled ? { cancelled: true } : {}),
