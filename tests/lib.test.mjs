@@ -6,7 +6,7 @@ import path from 'node:path';
 
 const require = createRequire(import.meta.url);
 const here = path.dirname(fileURLToPath(import.meta.url));
-const { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, UtilLib } = require(path.join(here, '..', 'web', 'lib.js'));
+const { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, UtilLib, ChatLib } = require(path.join(here, '..', 'web', 'lib.js'));
 
 // ---- MDLib.parse ----
 
@@ -693,4 +693,15 @@ test('debounce: cancel drops a pending call', async () => {
   fn.cancel();
   await sleep(40);
   assert.deepEqual(calls, []);
+});
+
+// ---- ChatLib.canMutate ----
+
+test('canMutate: allowed when idle', () => {
+  assert.equal(ChatLib.canMutate(false), true);
+  assert.equal(ChatLib.canMutate(undefined), true);
+});
+
+test('canMutate: blocked while a reply is streaming', () => {
+  assert.equal(ChatLib.canMutate(true), false);
 });

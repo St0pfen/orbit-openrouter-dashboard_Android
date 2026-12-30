@@ -478,6 +478,15 @@ const BackLib = {
   },
 };
 
+const ChatLib = {
+  // Whether switching chats, starting a new chat or changing the model is
+  // safe. A running stream owns its captured chat/model, so leave the UI
+  // locked until the reply finishes or is stopped.
+  canMutate(streaming) {
+    return !streaming;
+  },
+};
+
 const UtilLib = {
   // True when the scroll container is within `threshold` px of its bottom.
   nearBottom(scrollTop, clientHeight, scrollHeight, threshold) {
@@ -523,6 +532,7 @@ globalThis.SseLib = SseLib;
 globalThis.BackLib = BackLib;
 globalThis.MetaLib = MetaLib;
 globalThis.UtilLib = UtilLib;
+globalThis.ChatLib = ChatLib;
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, UtilLib };
+  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, UtilLib, ChatLib };
 }
