@@ -1,4 +1,4 @@
-use crate::keystore::{clear_key as remove_key_file, read_key, write_key};
+use crate::keystore::{clear_key as remove_key_file, read_key, validate_key, write_key};
 use crate::stream_logic::{error_message, pump, StreamEvent};
 use futures_util::StreamExt;
 use openrouter_mobile::openrouter::{
@@ -61,6 +61,7 @@ fn save_key(state: State<AppState>, key: String) -> Result<(), String> {
     if key.is_empty() {
         return Err("empty API key".to_string());
     }
+    validate_key(key).map_err(|e| format!("invalid API key: {e}"))?;
     write_key(&state.key_path, key).map_err(|e| format!("save key failed: {e}"))
 }
 
@@ -149,6 +150,7 @@ async fn save_mgmt_key(state: State<'_, AppState>, key: String) -> Result<(), St
     if key.is_empty() {
         return Err("empty management key".to_string());
     }
+    validate_key(key).map_err(|e| format!("invalid management key: {e}"))?;
     // Validate against GET /key: it must report is_management_key true.
     let resp = state
         .request(reqwest::Method::GET, "/key", key)
