@@ -155,6 +155,25 @@ header {
   background: var(--bg2);
 }
 .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; border-radius: 7px; }
+.file-chip {
+  position: relative;
+  flex: none;
+  display: flex;
+  align-items: center;
+  max-width: 160px;
+  height: 40px;
+  padding: 0 22px 0 10px;
+  border: 1px solid var(--control-border);
+  border-radius: 8px;
+  background: var(--bg2);
+  font-size: 12px;
+}
+.file-chip-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.file-chip .thumb-remove { top: -6px; right: -6px; }
 .thumb-remove {
   position: absolute;
   top: -6px;

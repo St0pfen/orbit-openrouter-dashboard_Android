@@ -1285,6 +1285,63 @@ const RoutingLib = {
     return parts.join(' \u00b7 ');
   },
 };
+const ChatCostLib = {
+  // Total cost, tokens and assistant answers for a conversation. Accepts a
+  // chat object or a messages array; only assistant messages carry usage in
+  // chat history. Legacy messages without usage still count as answers.
+  convCost(conv) {
+    const msgs = Array.isArray(conv)
+      ? conv
+      : (conv && Array.isArray(conv.messages) ? conv.messages : []);
+    let cost = 0, tokens = 0, answers = 0;
+    for (const m of msgs) {
+      if (!m || m.role !== 'assistant') continue;
+      answers++;
+      const u = m.usage;
+      if (!u || typeof u !== 'object') continue;
+      if (u.cost != null && u.cost !== '' && typeof u.cost !== 'boolean') {
+        const c = Number(u.cost);
+        if (Number.isFinite(c)) cost += c;
+      }
+      if (u.total_tokens != null && u.total_tokens !== '' && typeof u.total_tokens !== 'boolean') {
+        const t = Number(u.total_tokens);
+        if (Number.isFinite(t)) { tokens += t; continue; }
+      }
+      for (const k of ['prompt_tokens', 'completion_tokens']) {
+        const v = u[k];
+        if (v == null || v === '' || typeof v === 'boolean') continue;
+        const n = Number(v);
+        if (Number.isFinite(n)) tokens += n;
+      }
+    }
+    return { cost, tokens, answers };
+  },
+
+  // Pinned chats first, then highest conversation cost, then newest updatedAt;
+  // ties keep their existing order. Does not mutate the input.
+  sortByCost(convs) {
+    const list = Array.isArray(convs) ? convs : [];
+    const rank = (c, i) => ({
+      pinned: c && c.pinned ? 1 : 0,
+      cost: ChatCostLib.convCost(c).cost,
+      updatedAt: (() => {
+        const t = Number(c && c.updatedAt);
+        return Number.isFinite(t) && t > 0 ? t : 0;
+      })(),
+      i,
+    });
+    return list
+      .map((c, i) => ({ c, r: rank(c, i) }))
+      .sort((a, b) => {
+        if (a.r.pinned !== b.r.pinned) return b.r.pinned - a.r.pinned;
+        if (a.r.cost !== b.r.cost) return b.r.cost - a.r.cost;
+        if (a.r.updatedAt !== b.r.updatedAt) return b.r.updatedAt - a.r.updatedAt;
+        return a.r.i - b.r.i;
+      })
+      .map((x) => x.c);
+  },
+};
+const convCost = ChatCostLib.convCost;
 
 const StreamLib = {
   // True when an assistant message already holds visible streamed output.
@@ -1476,6 +1533,109 @@ const ShareLib = {
   },
 };
 
+const TEXT_LANGS = {
+  txt: 'text', text: 'text', log: 'text',
+  md: 'markdown', markdown: 'markdown',
+  csv: 'csv', tsv: 'tsv', json: 'json',
+  js: 'javascript', mjs: 'javascript', cjs: 'javascript', jsx: 'jsx',
+  ts: 'typescript', tsx: 'tsx',
+  py: 'python', rs: 'rust', go: 'go', java: 'java',
+  c: 'c', h: 'c', cpp: 'cpp', cc: 'cpp', hpp: 'cpp', cs: 'csharp',
+  rb: 'ruby', php: 'php',
+  sh: 'bash', bash: 'bash', zsh: 'bash', env: 'bash',
+  yml: 'yaml', yaml: 'yaml', toml: 'toml',
+  ini: 'ini', cfg: 'ini', conf: 'conf',
+  xml: 'xml', html: 'html', htm: 'html', css: 'css', scss: 'scss',
+  sql: 'sql', lua: 'lua', swift: 'swift', kt: 'kotlin', kts: 'kotlin',
+  vue: 'vue', svelte: 'svelte',
+};
+
+const TextFileLib = {
+  MAX_FILES: 3,
+  MAX_BYTES: 200 * 1024,
+  MAX_CHARS: 12000,
+
+  // Language label for a filename, or null when the extension is not a
+  // supported text/code type. Basename checks cover Dockerfile/Makefile.
+  languageFor(name) {
+    const base = String(name == null ? '' : name).trim().split(/[\\/]/).pop().toLowerCase();
+    if (!base) return null;
+    if (base === 'dockerfile') return 'dockerfile';
+    if (base === 'makefile') return 'makefile';
+    const dot = base.lastIndexOf('.');
+    if (dot < 0) return null;
+    const ext = base.slice(dot + 1);
+    return Object.prototype.hasOwnProperty.call(TEXT_LANGS, ext) ? TEXT_LANGS[ext] : null;
+  },
+
+  isTextName(name) {
+    return TextFileLib.languageFor(name) != null;
+  },
+
+  // Validate a candidate text file; returns {ok} or {ok:false, message}.
+  validateFile(file, opts) {
+    const maxBytes = opts && Number(opts.maxBytes) > 0 ? Number(opts.maxBytes) : TextFileLib.MAX_BYTES;
+    if (!file) return { ok: false, message: 'Could not read the selected file.' };
+    const name = String(file.name || 'file');
+    const type = String(file.type || '');
+    if (/^image\//i.test(type)) return { ok: false, message: name + ' is not a text file.' };
+    if (!TextFileLib.isTextName(name)) return { ok: false, message: name + ' is not a supported text file.' };
+    const size = Number(file.size);
+    if (Number.isFinite(size) && size > maxBytes) {
+      return { ok: false, message: name + ' is too large (max ' + Math.round(maxBytes / 1024) + ' KB).' };
+    }
+    return { ok: true };
+  },
+
+  isTextFile(file, opts) {
+    return TextFileLib.validateFile(file, opts).ok;
+  },
+
+  // Split a file selection into text files, non-text files (candidates for
+  // the image pipeline), rejected text files and quota-skipped text files.
+  planSelection(files, used, opts) {
+    const maxFiles = opts && Number(opts.maxFiles) > 0 ? Math.floor(Number(opts.maxFiles)) : TextFileLib.MAX_FILES;
+    const maxBytes = opts && Number(opts.maxBytes) > 0 ? Number(opts.maxBytes) : TextFileLib.MAX_BYTES;
+    const list = Array.from(files || []);
+    const accepted = [], rejected = [], rest = [];
+    let skipped = 0;
+    let free = Math.max(0, maxFiles - Math.max(0, Number(used) || 0));
+    for (const f of list) {
+      if (!TextFileLib.isTextName(f && f.name)) { rest.push(f); continue; }
+      const v = TextFileLib.validateFile(f, { maxBytes });
+      if (!v.ok) { rejected.push({ name: String((f && f.name) || 'file'), message: v.message }); continue; }
+      if (free <= 0) { skipped++; continue; }
+      free--;
+      accepted.push(f);
+    }
+    return { accepted, rejected, skipped, rest };
+  },
+
+  // Truncate text to maxChars with metadata for a user notice.
+  truncateText(text, opts) {
+    const s = String(text == null ? '' : text);
+    const max = opts && Number(opts.maxChars) > 0 ? Math.floor(Number(opts.maxChars)) : TextFileLib.MAX_CHARS;
+    if (s.length <= max) return { text: s, truncated: false, omitted: 0 };
+    return { text: s.slice(0, max), truncated: true, omitted: s.length - max };
+  },
+
+  // Fenced markdown prompt block for a text file object carrying name + text.
+  // Grows the fence past any backtick runs in the content and marks truncation.
+  fileToPromptBlock(file, opts) {
+    const f = file || {};
+    const name = String(f.name || 'file');
+    const raw = f.text != null ? String(f.text) : '';
+    const cut = TextFileLib.truncateText(raw, opts);
+    const body = cut.text + (cut.truncated ? '\n… [truncated ' + cut.omitted + ' characters]' : '');
+    const runs = body.match(/`+/g) || [];
+    const longest = runs.reduce((m, r) => Math.max(m, r.length), 0);
+    const fence = '`'.repeat(Math.max(3, longest + 1));
+    const lang = TextFileLib.languageFor(name) || 'text';
+    return 'File: ' + name + '\n' + fence + lang + '\n' + body + '\n' + fence;
+  },
+};
+const isTextFile = TextFileLib.isTextFile;
+const fileToPromptBlock = TextFileLib.fileToPromptBlock;
 
 const BUDGET_MONTH_RE = /^\d{4}-\d{2}$/;
 
@@ -2279,6 +2439,7 @@ globalThis.ChatLib = ChatLib;
 globalThis.OptionsLib = OptionsLib;
 globalThis.RoutingLib = RoutingLib;
 globalThis.ImageLib = ImageLib;
+globalThis.TextFileLib = TextFileLib;
 globalThis.ShareLib = ShareLib;
 globalThis.FormatLib = FormatLib;
 globalThis.BudgetLib = BudgetLib;
@@ -2290,6 +2451,10 @@ globalThis.NativeLib = NativeLib;
 globalThis.LockLib = LockLib;
 globalThis.CompareLib = CompareLib;
 globalThis.ExportLib = ExportLib;
+globalThis.ChatCostLib = ChatCostLib;
+globalThis.convCost = convCost;
+globalThis.isTextFile = isTextFile;
+globalThis.fileToPromptBlock = fileToPromptBlock;
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, CacheLib, SseLib, BackLib, MetaLib, A11yLib, StreamLib, RateLib, UtilLib, ChatLib, OptionsLib, RoutingLib, ImageLib, ShareLib, FormatLib, BudgetLib, FreeQuotaLib, UsageLib, EndpointLib, AudioLib, NativeLib, LockLib, CompareLib, ExportLib };
+  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, CacheLib, SseLib, BackLib, MetaLib, A11yLib, StreamLib, RateLib, UtilLib, ChatLib, OptionsLib, RoutingLib, ImageLib, TextFileLib, ShareLib, FormatLib, BudgetLib, FreeQuotaLib, UsageLib, EndpointLib, AudioLib, NativeLib, LockLib, CompareLib, ExportLib, ChatCostLib, convCost, isTextFile, fileToPromptBlock };
 }
