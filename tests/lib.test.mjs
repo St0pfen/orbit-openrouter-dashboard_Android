@@ -6,7 +6,7 @@ import path from 'node:path';
 
 const require = createRequire(import.meta.url);
 const here = path.dirname(fileURLToPath(import.meta.url));
-const { MDLib, ModelLib, ActivityLib, LogLib } = require(path.join(here, '..', 'web', 'lib.js'));
+const { MDLib, ModelLib, ActivityLib, LogLib, StorageLib } = require(path.join(here, '..', 'web', 'lib.js'));
 
 // ---- MDLib.parse ----
 
@@ -337,4 +337,92 @@ test('totals: counts entries and sums tokens and cost, ignoring null fields', ()
 test('totals: empty input yields zeros', () => {
   assert.deepEqual(LogLib.totals([]), { count: 0, tokens: 0, cost: 0 });
   assert.deepEqual(LogLib.totals(null), { count: 0, tokens: 0, cost: 0 });
+});
+
+// ---- StorageLib ----
+
+test('safeParseArray: valid JSON array returns it', () => {
+  assert.deepEqual(StorageLib.safeParseArray('[1,{"a":2}]'), [1, { a: 2 }]);
+});
+
+test('safeParseArray: corrupt JSON falls back to empty array', () => {
+  assert.deepEqual(StorageLib.safeParseArray('[{broken'), []);
+  assert.deepEqual(StorageLib.safeParseArray('not json'), []);
+});
+
+test('safeParseArray: non-array JSON and empty input give empty array', () => {
+  assert.deepEqual(StorageLib.safeParseArray('{"a":1}'), []);
+  assert.deepEqual(StorageLib.safeParseArray('null'), []);
+  assert.deepEqual(StorageLib.safeParseArray('42'), []);
+  assert.deepEqual(StorageLib.safeParseArray(''), []);
+  assert.deepEqual(StorageLib.safeParseArray(null), []);
+  assert.deepEqual(StorageLib.safeParseArray(undefined), []);
+});
+
+test('isQuotaError: recognizes quota errors by name or code', () => {
+  assert.equal(StorageLib.isQuotaError({ name: 'QuotaExceededError' }), true);
+  assert.equal(StorageLib.isQuotaError({ name: 'NS_ERROR_DOM_QUOTA_REACHED' }), true);
+  assert.equal(StorageLib.isQuotaError({ code: 22 }), true);
+  assert.equal(StorageLib.isQuotaError({ name: 'TypeError' }), false);
+  assert.equal(StorageLib.isQuotaError(null), false);
+});
+
+test('write: stores value and returns true on success', () => {
+  const map = new Map();
+  const storage = { setItem: (k, v) => map.set(k, v) };
+  assert.equal(StorageLib.write(storage, 'k', 'v'), true);
+  assert.equal(map.get('k'), 'v');
+});
+
+test('write: quota error invokes callback and returns false without throwing', () => {
+  const err = Object.assign(new Error('quota'), { name: 'QuotaExceededError' });
+  const storage = { setItem: () => { throw err; } };
+  let seen = null;
+  assert.equal(StorageLib.write(storage, 'k', 'v', (e) => { seen = e; }), false);
+  assert.equal(seen, err);
+});
+
+test('write: non-quota error returns false and does not call quota callback', () => {
+  const storage = { setItem: () => { throw new Error('denied'); } };
+  let called = false;
+  assert.equal(StorageLib.write(storage, 'k', 'v', () => { called = true; }), false);
+  assert.equal(called, false);
+});
+
+test('stripImageData: drops images from older user messages, keeps latest when asked', () => {
+  const convs = [
+    {
+      id: 'c1',
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: 'old' }, { type: 'image_url', image_url: { url: 'data:image/jpeg;base64,OLD' } }] },
+        { role: 'assistant', content: 'reply' },
+        { role: 'user', content: [{ type: 'text', text: 'new' }, { type: 'image_url', image_url: { url: 'data:image/jpeg;base64,NEW' } }] },
+      ],
+    },
+  ];
+  const kept = StorageLib.stripImageData(convs, { keepLatest: true });
+  assert.deepEqual(kept[0].messages[0].content, [{ type: 'text', text: 'old' }]);
+  assert.equal(kept[0].messages[2].content.length, 2);
+  assert.equal(kept[0].messages[2].content[1].image_url.url, 'data:image/jpeg;base64,NEW');
+  // original not mutated
+  assert.equal(convs[0].messages[0].content.length, 2);
+});
+
+test('stripImageData: keepLatest false drops all image parts and handles image-only messages', () => {
+  const convs = [
+    { id: 'c1', messages: [
+      { role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/jpeg;base64,A' } }] },
+      { role: 'user', content: [{ type: 'text', text: 'hi' }, { type: 'image_url', image_url: { url: 'data:image/jpeg;base64,B' } }] },
+      { role: 'user', content: 'plain string' },
+    ] },
+  ];
+  const bare = StorageLib.stripImageData(convs, { keepLatest: false });
+  assert.equal(bare[0].messages[0].content, '');
+  assert.deepEqual(bare[0].messages[1].content, [{ type: 'text', text: 'hi' }]);
+  assert.equal(bare[0].messages[2].content, 'plain string');
+});
+
+test('stripImageData: tolerates non-array input and conversations without messages', () => {
+  assert.deepEqual(StorageLib.stripImageData(null), []);
+  assert.deepEqual(StorageLib.stripImageData([{ id: 'x' }]), [{ id: 'x', messages: [] }]);
 });

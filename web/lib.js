@@ -317,10 +317,66 @@ const LogLib = {
   },
 };
 
+const StorageLib = {
+  // Parse a JSON storage value that must be an array; corrupt or wrong-shaped data yields [].
+  safeParseArray(raw) {
+    if (typeof raw !== 'string' || !raw) return [];
+    try {
+      const value = JSON.parse(raw);
+      return Array.isArray(value) ? value : [];
+    } catch {
+      return [];
+    }
+  },
+
+  isQuotaError(e) {
+    if (!e) return false;
+    return e.name === 'QuotaExceededError' || e.name === 'NS_ERROR_DOM_QUOTA_REACHED' || e.code === 22 || e.code === 1014;
+  },
+
+  // localStorage write that never throws. Returns false on any error; invokes
+  // onQuotaError only for quota failures.
+  write(storage, key, value, onQuotaError) {
+    try {
+      storage.setItem(key, value);
+      return true;
+    } catch (e) {
+      if (StorageLib.isQuotaError(e) && typeof onQuotaError === 'function') onQuotaError(e);
+      return false;
+    }
+  },
+
+  // Return a copy of conversations with base64 image parts removed from older
+  // user messages. With keepLatest, the newest user message per conversation
+  // keeps its images. The input is not mutated.
+  stripImageData(convs, opts) {
+    const keepLatest = !!(opts && opts.keepLatest);
+    const list = Array.isArray(convs) ? convs : [];
+    return list.map((c) => {
+      const msgs = c && Array.isArray(c.messages) ? c.messages : [];
+      let lastUser = -1;
+      if (keepLatest) {
+        for (let i = msgs.length - 1; i >= 0; i--) {
+          if (msgs[i] && msgs[i].role === 'user') { lastUser = i; break; }
+        }
+      }
+      const messages = msgs.map((m, i) => {
+        if (!m || !Array.isArray(m.content)) return m;
+        if (!m.content.some((p) => p && p.type === 'image_url')) return m;
+        if (keepLatest && i === lastUser) return m;
+        const parts = m.content.filter((p) => !(p && p.type === 'image_url'));
+        return { ...m, content: parts.length ? parts : '' };
+      });
+      return { ...c, messages };
+    });
+  },
+};
+
 globalThis.MDLib = MDLib;
 globalThis.ModelLib = ModelLib;
 globalThis.ActivityLib = ActivityLib;
 globalThis.LogLib = LogLib;
+globalThis.StorageLib = StorageLib;
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { MDLib, ModelLib, ActivityLib, LogLib };
+  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib };
 }
