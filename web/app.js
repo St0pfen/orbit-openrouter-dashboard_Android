@@ -2083,6 +2083,59 @@ $('#fileInput').addEventListener('change', async (e) => {
   if (messages.length) notice(messages.join(' '));
 });
 
+// ---- Android share target ----
+function dataUrlToBlob(dataUrl) {
+  const comma = dataUrl.indexOf(',');
+  const header = dataUrl.slice(0, comma);
+  const mime = (header.slice(5).split(';')[0] || 'image/jpeg').trim();
+  const bin = atob(dataUrl.slice(comma + 1));
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new Blob([bytes], { type: mime });
+}
+let shareBusy = false, shareAgain = false;
+async function pullPendingShare() {
+  if (!TAURI) return;
+  if (shareBusy) { shareAgain = true; return; }
+  shareBusy = true;
+  try {
+    const payload = await invoke('take_pending_share').catch(() => null);
+    if (!payload) return;
+    const res = ShareLib.applyShare(payload, { text: input.value, images: pendingImages });
+    if (res.text !== input.value) {
+      input.value = res.text;
+      autoGrow();
+    }
+    const messages = [];
+    if (res.rejected) messages.push('A shared image could not be added.');
+    if (res.skipped) messages.push(`Up to ${ImageLib.MAX_IMAGES} images allowed — ${res.skipped} not added.`);
+    if (res.accepted.length) {
+      const gen0 = pendingGen;
+      imageInflight += res.accepted.length;
+      for (const dataUrl of res.accepted) {
+        try {
+          const blob = dataUrlToBlob(dataUrl);
+          const file = new File([blob], 'shared-image', { type: blob.type || 'image/jpeg' });
+          const url = await downscaleImage(file);
+          if (gen0 === pendingGen && pendingImages.length < ImageLib.MAX_IMAGES) pendingImages.push(url);
+        } catch {
+          messages.push('A shared image could not be added.');
+        } finally {
+          imageInflight--;
+          renderPending();
+        }
+      }
+    }
+    if (messages.length) notice(messages.join(' '));
+  } finally {
+    shareBusy = false;
+    if (shareAgain) {
+      shareAgain = false;
+      pullPendingShare();
+    }
+  }
+}
+
 // ---- chat ----
 async function errorText(res) {
   try {
@@ -2537,6 +2590,10 @@ window.addEventListener('online', () => {
 render();
 syncHeader();
 applyMode();
+if (TAURI && window.__TAURI__.event && typeof window.__TAURI__.event.listen === 'function') {
+  window.__TAURI__.event.listen('share-target://share', () => { pullPendingShare(); }).catch(() => {});
+}
+pullPendingShare();
 if (TAURI) {
   invoke('has_key').then((has) => {
     if (has) { keyStored = true; loadMeta(); } else showToken(loadMeta);

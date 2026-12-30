@@ -5,6 +5,9 @@ pub mod stream_logic;
 mod tauri_app;
 
 #[cfg(feature = "app")]
+pub mod share_target;
+
+#[cfg(feature = "app")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri_app::run()

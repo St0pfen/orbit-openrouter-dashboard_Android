@@ -1322,6 +1322,45 @@ const ImageLib = {
 };
 
 
+const ShareLib = {
+  // True for an image data URL of an accepted type within the image size cap.
+  isImageDataUrl(value) {
+    if (typeof value !== 'string') return false;
+    const m = /^data:image\/(png|jpe?g|gif|webp);base64,/.exec(value);
+    if (!m) return false;
+    if (value.length <= m[0].length) return false;
+    return value.length <= Math.ceil(ImageLib.MAX_BYTES / 3) * 4 + 1024;
+  },
+
+  // Merge an incoming Android share payload into the current composer state.
+  // Text is trimmed and appended after existing composer text on a new line.
+  // Images are accepted up to the remaining quota; invalid URLs are rejected
+  // and valid overflow images are counted in `skipped`.
+  applyShare(payload, current, opts) {
+    const cur = current || {};
+    const existingText = typeof cur.text === 'string' ? cur.text : '';
+    const existingImages = Array.isArray(cur.images) ? cur.images.slice() : [];
+    const maxImages = opts && Number(opts.maxImages) > 0 ? Math.floor(Number(opts.maxImages)) : ImageLib.MAX_IMAGES;
+    const incomingText = payload && typeof payload.text === 'string' ? payload.text.trim() : '';
+    let text = existingText;
+    if (incomingText) {
+      text = existingText ? existingText.replace(/\s+$/, '') + '\n' + incomingText : incomingText;
+    }
+    const incoming = payload && Array.isArray(payload.images) ? payload.images : [];
+    let free = Math.max(0, maxImages - existingImages.length);
+    const accepted = [];
+    let rejected = 0, skipped = 0;
+    for (const image of incoming) {
+      if (!ShareLib.isImageDataUrl(image)) { rejected++; continue; }
+      if (free <= 0) { skipped++; continue; }
+      free--;
+      accepted.push(image);
+    }
+    return { text, images: existingImages.concat(accepted), accepted, rejected, skipped };
+  },
+};
+
+
 const BUDGET_MONTH_RE = /^\d{4}-\d{2}$/;
 
 const BudgetLib = {
@@ -1817,6 +1856,7 @@ globalThis.ChatLib = ChatLib;
 globalThis.OptionsLib = OptionsLib;
 globalThis.RoutingLib = RoutingLib;
 globalThis.ImageLib = ImageLib;
+globalThis.ShareLib = ShareLib;
 globalThis.FormatLib = FormatLib;
 globalThis.BudgetLib = BudgetLib;
 globalThis.FreeQuotaLib = FreeQuotaLib;
@@ -1824,5 +1864,5 @@ globalThis.UsageLib = UsageLib;
 globalThis.EndpointLib = EndpointLib;
 globalThis.AudioLib = AudioLib;
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, A11yLib, ChatLib, OptionsLib, RoutingLib, StreamLib, RateLib, UtilLib, ImageLib, FormatLib, BudgetLib, FreeQuotaLib, UsageLib, EndpointLib, AudioLib };
+  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, A11yLib, ChatLib, OptionsLib, RoutingLib, StreamLib, RateLib, UtilLib, ImageLib, ShareLib, FormatLib, BudgetLib, FreeQuotaLib, UsageLib, EndpointLib, AudioLib };
 }

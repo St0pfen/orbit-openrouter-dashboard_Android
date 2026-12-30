@@ -450,6 +450,7 @@ pub fn run() {
                 .on_navigation(|_webview, url| is_allowed_navigation(url))
                 .build(),
         )
+        .plugin(crate::share_target::plugin())
         .setup(|app| {
             let dir = app.path().app_config_dir()?;
             app.manage(AppState::new(dir.join("key"), dir.join("mgmt_key")));
@@ -470,7 +471,8 @@ pub fn run() {
             chat,
             cancel_chat,
             transcribe,
-            speak
+            speak,
+            crate::share_target::take_pending_share
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
