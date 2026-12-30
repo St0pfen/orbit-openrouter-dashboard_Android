@@ -6,7 +6,7 @@ import path from 'node:path';
 
 const require = createRequire(import.meta.url);
 const here = path.dirname(fileURLToPath(import.meta.url));
-const { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib } = require(path.join(here, '..', 'web', 'lib.js'));
+const { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib } = require(path.join(here, '..', 'web', 'lib.js'));
 
 // ---- MDLib.parse ----
 
@@ -496,4 +496,143 @@ test('back: mandatory token screen at startup keeps default exit', () => {
 
 test('back: running stream stops instead of killing the app', () => {
   assert.equal(BackLib.route({ streaming: true }), 'stop-stream');
+});
+
+// ---- MetaLib.classifyError ----
+
+test('classifyError: 401 status is an auth error', () => {
+  const e = MetaLib.classifyError({ message: 'HTTP 401', status: 401 }, true);
+  assert.equal(e.kind, 'auth');
+  assert.equal(e.retryable, false);
+});
+
+test('classifyError: auth message patterns stay auth errors', () => {
+  for (const msg of ['No API key found', 'Unauthorized', 'user not found', 'Invalid API key']) {
+    assert.equal(MetaLib.classifyError(new Error(msg), true).kind, 'auth');
+  }
+  const flagged = Object.assign(new Error('nope'), { unauthorized: true });
+  assert.equal(MetaLib.classifyError(flagged, true).kind, 'auth');
+});
+
+test('classifyError: navigator offline turns errors into offline kind', () => {
+  const e = MetaLib.classifyError(new Error('Failed to fetch'), false);
+  assert.equal(e.kind, 'offline');
+  assert.equal(e.message, 'Failed to fetch');
+  assert.equal(e.retryable, true);
+});
+
+test('classifyError: network errors count as offline even when navigator.onLine is true', () => {
+  assert.equal(MetaLib.classifyError(new TypeError('Failed to fetch'), true).kind, 'offline');
+  assert.equal(MetaLib.classifyError(new Error('NetworkError when attempting to fetch resource.'), true).kind, 'offline');
+  assert.equal(MetaLib.classifyError(new Error('fetch failed'), true).kind, 'offline');
+});
+
+test('classifyError: HTTP errors keep status and message', () => {
+  const e = MetaLib.classifyError({ message: 'HTTP 500', status: 500 }, true);
+  assert.equal(e.kind, 'http');
+  assert.equal(e.status, 500);
+  assert.equal(e.message, 'HTTP 500');
+  assert.equal(e.retryable, true);
+});
+
+test('classifyError: generic and empty errors are retryable', () => {
+  const e = MetaLib.classifyError(new Error('boom'), true);
+  assert.equal(e.kind, 'error');
+  assert.equal(e.message, 'boom');
+  assert.equal(e.retryable, true);
+  const empty = MetaLib.classifyError(null, true);
+  assert.equal(empty.kind, 'error');
+  assert.ok(empty.message.length > 0);
+});
+
+// ---- MetaLib.reduceMeta ----
+
+const errOffline = { kind: 'offline', message: 'down', retryable: true };
+const errHttp = { kind: 'http', status: 503, message: 'HTTP 503', retryable: true };
+
+test('initialMeta: defaults online and idle', () => {
+  const s = MetaLib.initialMeta();
+  assert.equal(s.online, true);
+  assert.deepEqual(s.models, []);
+  assert.equal(s.modelsStatus, 'idle');
+  assert.equal(s.modelsError, null);
+  assert.equal(s.keyStatus, 'idle');
+  assert.equal(s.key, null);
+  assert.equal(s.keyError, null);
+  assert.equal(MetaLib.initialMeta(false).online, false);
+});
+
+test('reduceMeta: start moves to loading and clears previous errors', () => {
+  let s = MetaLib.initialMeta(true);
+  s = MetaLib.reduceMeta(s, { type: 'models-error', error: errOffline });
+  s = MetaLib.reduceMeta(s, { type: 'key-error', error: errHttp });
+  s = MetaLib.reduceMeta(s, { type: 'models-start' });
+  s = MetaLib.reduceMeta(s, { type: 'key-start' });
+  assert.equal(s.modelsStatus, 'loading');
+  assert.equal(s.modelsError, null);
+  assert.equal(s.keyStatus, 'loading');
+  assert.equal(s.keyError, null);
+});
+
+test('reduceMeta: key failure does not undo loaded models', () => {
+  const list = [{ id: 'a/b' }];
+  let s = MetaLib.initialMeta(true);
+  s = MetaLib.reduceMeta(s, { type: 'models-start' });
+  s = MetaLib.reduceMeta(s, { type: 'key-start' });
+  s = MetaLib.reduceMeta(s, { type: 'models-ok', models: list });
+  s = MetaLib.reduceMeta(s, { type: 'key-error', error: errOffline });
+  assert.equal(s.modelsStatus, 'ready');
+  assert.equal(s.modelsError, null);
+  assert.deepEqual(s.models, list);
+  assert.equal(s.keyStatus, 'error');
+  assert.equal(s.key, null);
+  assert.deepEqual(s.keyError, errOffline);
+});
+
+test('reduceMeta: models-ok normalizes non-array input and clears error', () => {
+  let s = MetaLib.initialMeta(true);
+  s = MetaLib.reduceMeta(s, { type: 'models-error', error: errHttp });
+  s = MetaLib.reduceMeta(s, { type: 'models-ok', models: null });
+  assert.deepEqual(s.models, []);
+  assert.equal(s.modelsStatus, 'ready');
+  assert.equal(s.modelsError, null);
+});
+
+test('reduceMeta: models-error keeps previously loaded models for stale display', () => {
+  const list = [{ id: 'x' }];
+  let s = MetaLib.initialMeta(true);
+  s = MetaLib.reduceMeta(s, { type: 'models-ok', models: list });
+  s = MetaLib.reduceMeta(s, { type: 'models-error', error: errOffline });
+  assert.deepEqual(s.models, list);
+  assert.equal(s.modelsStatus, 'error');
+  assert.deepEqual(s.modelsError, errOffline);
+});
+
+test('reduceMeta: key-ok stores key and clears key error', () => {
+  let s = MetaLib.initialMeta(true);
+  s = MetaLib.reduceMeta(s, { type: 'key-error', error: errHttp });
+  s = MetaLib.reduceMeta(s, { type: 'key-ok', key: { usage_daily: 1 } });
+  assert.deepEqual(s.key, { usage_daily: 1 });
+  assert.equal(s.keyStatus, 'ready');
+  assert.equal(s.keyError, null);
+});
+
+test('reduceMeta: online action updates connectivity flag', () => {
+  let s = MetaLib.initialMeta(true);
+  s = MetaLib.reduceMeta(s, { type: 'online', online: false });
+  assert.equal(s.online, false);
+  s = MetaLib.reduceMeta(s, { type: 'online', online: true });
+  assert.equal(s.online, true);
+});
+
+test('reduceMeta: error actions get a default error object and unknown actions are ignored', () => {
+  const s = MetaLib.initialMeta(true);
+  const a = MetaLib.reduceMeta(s, { type: 'models-error' });
+  assert.equal(a.modelsStatus, 'error');
+  assert.ok(a.modelsError && a.modelsError.message);
+  assert.equal(a.modelsError.retryable, true);
+  const b = MetaLib.reduceMeta(s, { type: 'key-error' });
+  assert.equal(b.keyStatus, 'error');
+  assert.ok(b.keyError && b.keyError.message);
+  assert.equal(MetaLib.reduceMeta(s, { type: 'unknown' }), s);
 });
