@@ -2142,6 +2142,103 @@ const AudioLib = {
   },
 };
 
+const CreateLib = {
+  DEFAULT_TTS_MODEL: 'openai/gpt-4o-mini-tts',
+
+  MODES: [
+    { id: 'chat', label: 'Chat', description: 'Text chat', placeholder: 'Message…' },
+    { id: 'image', label: 'Image', description: 'Generate images', placeholder: 'Describe the image…' },
+    { id: 'video', label: 'Video', description: 'Generate videos', placeholder: 'Describe the video…' },
+    { id: 'audio', label: 'Audio', description: 'Text to speech', placeholder: 'Text to speak…' },
+  ],
+
+  mode(id) {
+    return this.MODES.find((m) => m.id === id) || this.MODES[0];
+  },
+
+  label(id) {
+    return this.mode(id).label;
+  },
+
+  placeholder(id) {
+    return this.mode(id).placeholder;
+  },
+
+  isChat(id) {
+    return this.mode(id).id === 'chat';
+  },
+
+  // Normalize backend {images:[url]} or upstream {data:[{url|b64_json}]} shapes.
+  imageUrls(payload) {
+    const out = [];
+    const add = (s) => {
+      if (typeof s === 'string' && s.trim()) out.push(s.trim());
+    };
+    if (!payload || typeof payload !== 'object') return out;
+    if (Array.isArray(payload.images)) {
+      payload.images.forEach(add);
+      return out;
+    }
+    const data = Array.isArray(payload.data)
+      ? payload.data
+      : Array.isArray(payload)
+        ? payload
+        : [];
+    for (const item of data) {
+      if (typeof item === 'string') {
+        add(item);
+        continue;
+      }
+      if (!item || typeof item !== 'object') continue;
+      if (typeof item.url === 'string' && item.url.trim()) add(item.url);
+      else if (typeof item.b64_json === 'string' && item.b64_json.trim()) {
+        add('data:image/png;base64,' + item.b64_json.trim());
+      }
+    }
+    return out;
+  },
+
+  isTerminalVideoStatus(status) {
+    const s = String(status == null ? '' : status).trim().toLowerCase();
+    return s === 'completed' || s === 'failed' || s === 'cancelled' || s === 'expired';
+  },
+
+  // Models whose architecture output_modalities contains "audio"; default TTS fallback.
+  audioModels(models) {
+    const src = Array.isArray(models) ? models : [];
+    const out = [];
+    for (const m of src) {
+      if (!m || typeof m !== 'object' || typeof m.id !== 'string' || !m.id) continue;
+      const outs = Array.isArray(m.output_modalities) ? m.output_modalities : [];
+      if (!outs.some((x) => String(x).toLowerCase() === 'audio')) continue;
+      out.push({ id: m.id, name: m.name || m.id, description: m.description || '' });
+    }
+    if (!out.length) {
+      return [{ id: this.DEFAULT_TTS_MODEL, name: this.DEFAULT_TTS_MODEL, description: '' }];
+    }
+    return out;
+  },
+
+  filterModels(list, q) {
+    const needle = String(q == null ? '' : q).trim().toLowerCase();
+    const src = Array.isArray(list) ? list : [];
+    return src.filter((m) => {
+      if (!m || typeof m !== 'object') return false;
+      if (!needle) return true;
+      const hay = ((m.name || '') + ' ' + (m.id || '') + ' ' + (m.description || '')).toLowerCase();
+      return hay.includes(needle);
+    });
+  },
+
+  // Keep a remembered selection when it still exists; otherwise pick the first model.
+  effectiveModel(list, selected) {
+    const src = Array.isArray(list) ? list : [];
+    const sel = typeof selected === 'string' ? selected.trim() : '';
+    if (sel && src.some((m) => m && m.id === sel)) return sel;
+    return src[0] && src[0].id ? src[0].id : '';
+  },
+};
+
 const NativeLib = {
   SHORTCUT_TARGETS: ['new_chat', 'activity', 'logs', 'credits'],
 
@@ -2447,6 +2544,7 @@ globalThis.FreeQuotaLib = FreeQuotaLib;
 globalThis.UsageLib = UsageLib;
 globalThis.EndpointLib = EndpointLib;
 globalThis.AudioLib = AudioLib;
+globalThis.CreateLib = CreateLib;
 globalThis.NativeLib = NativeLib;
 globalThis.LockLib = LockLib;
 globalThis.CompareLib = CompareLib;
@@ -2456,5 +2554,5 @@ globalThis.convCost = convCost;
 globalThis.isTextFile = isTextFile;
 globalThis.fileToPromptBlock = fileToPromptBlock;
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, CacheLib, SseLib, BackLib, MetaLib, A11yLib, StreamLib, RateLib, UtilLib, ChatLib, OptionsLib, RoutingLib, ImageLib, TextFileLib, ShareLib, FormatLib, BudgetLib, FreeQuotaLib, UsageLib, EndpointLib, AudioLib, NativeLib, LockLib, CompareLib, ExportLib, ChatCostLib, convCost, isTextFile, fileToPromptBlock };
+  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, CacheLib, SseLib, BackLib, MetaLib, A11yLib, StreamLib, RateLib, UtilLib, ChatLib, OptionsLib, RoutingLib, ImageLib, TextFileLib, ShareLib, FormatLib, BudgetLib, FreeQuotaLib, UsageLib, EndpointLib, AudioLib, CreateLib, NativeLib, LockLib, CompareLib, ExportLib, ChatCostLib, convCost, isTextFile, fileToPromptBlock };
 }

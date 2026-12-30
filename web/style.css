@@ -137,6 +137,19 @@ header {
   white-space: nowrap;
   text-align: left;
 }
+.mode-btn { flex: none; }
+.create-card .msg-text { margin-bottom: 4px; }
+.create-img { max-height: 320px; }
+.create-video {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  margin-top: 4px;
+  border-radius: 10px;
+}
+.create-audio { display: block; width: 100%; margin-top: 4px; }
+.create-status { padding: 2px 0; }
+.create-status.err { color: var(--err); }
 #attachBtn { flex: none; min-width: 44px; height: 44px; padding: 0 10px; font-size: 18px; line-height: 1; }
 .pending {
   display: flex;

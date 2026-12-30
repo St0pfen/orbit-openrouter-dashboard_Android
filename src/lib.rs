@@ -17,6 +17,8 @@ pub struct AppState {
     pub client: reqwest::Client,
     /// Client for SSE chat streams: connect timeout only, no total request timeout.
     pub stream_client: reqwest::Client,
+    /// Client for video status polls: never follows redirects.
+    pub poll_client: reqwest::Client,
     pub api_key: String,
     pub base_url: String,
     pub token: String,
@@ -34,9 +36,16 @@ impl AppState {
             .connect_timeout(CONNECT_TIMEOUT)
             .build()
             .expect("http client");
+        let poll_client = reqwest::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("http client");
         Self {
             client,
             stream_client,
+            poll_client,
             api_key: api_key.into(),
             base_url: base_url.into().trim_end_matches('/').to_string(),
             token: token.into(),

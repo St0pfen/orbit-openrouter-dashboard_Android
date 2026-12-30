@@ -3,9 +3,11 @@ use crate::stream_logic::{error_message, pump, CancelToken, StreamEvent};
 use futures_util::StreamExt;
 use openrouter_mobile::http_error::format_http_error;
 use openrouter_mobile::openrouter::{
-    base64_encode, chat_request_body, endpoint_path, speech_request_body, transcription_request_body,
-    trim_activity, trim_credits, trim_endpoints, trim_generation, trim_key, trim_keys,
-    trim_models, trim_presets, web_search_tools, ChatOptions,
+    base64_encode, chat_request_body, endpoint_path, image_request_body, speech_request_body,
+    transcription_request_body, trim_activity, trim_credits, trim_endpoints, trim_generation,
+    trim_image_models, trim_images, trim_key, trim_keys, trim_models, trim_presets,
+    trim_video_models, trim_video_status, trim_video_submit, video_request_body, video_status_path,
+    web_search_tools, ChatOptions,
 };
 use openrouter_mobile::{REQUEST_TIMEOUT, STREAM_HANDSHAKE_TIMEOUT};
 use serde_json::{json, Value};
@@ -25,6 +27,8 @@ pub struct AppState {
     client: reqwest::Client,
     /// SSE chat streams: no total timeout, handshake bounded at send().
     stream_client: reqwest::Client,
+    /// Video status polls: never follow redirects.
+    poll_client: reqwest::Client,
     base_url: String,
     key_path: PathBuf,
     mgmt_key_path: PathBuf,
@@ -42,9 +46,16 @@ impl AppState {
             .connect_timeout(CONNECT_TIMEOUT)
             .build()
             .expect("http client");
+        let poll_client = reqwest::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("http client");
         Self {
             client,
             stream_client,
+            poll_client,
             base_url: DEFAULT_BASE_URL.to_string(),
             key_path,
             mgmt_key_path,
@@ -128,6 +139,38 @@ async fn get_json_with_key(
 async fn get_json(state: &AppState, path: &str) -> Result<Value, String> {
     let key = state.key()?;
     get_json_with_key(state, path, &key).await
+}
+
+/// GET an upstream JSON document on the no-redirect poll client.
+async fn get_json_no_redirect(state: &AppState, path: &str, key: &str) -> Result<Value, String> {
+    let resp = AppState::request_with(
+        &state.poll_client,
+        &state.base_url,
+        reqwest::Method::GET,
+        path,
+        key,
+    )
+    .send()
+    .await
+    .map_err(|e| format!("upstream request failed: {e}"))?;
+    let status = resp.status();
+    let retry_after = resp
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("upstream read failed: {e}"))?;
+    if !status.is_success() {
+        return Err(format_http_error(
+            status.as_u16(),
+            retry_after.as_deref(),
+            &body,
+        ));
+    }
+    serde_json::from_str(&body).map_err(|_| "invalid upstream response".to_string())
 }
 
 async fn post_json_with_key(
@@ -321,6 +364,52 @@ async fn speak(
         "audio_base64": base64_encode(&bytes),
         "content_type": content_type,
     }))
+}
+
+#[tauri::command]
+async fn image_models(state: State<'_, AppState>) -> Result<Vec<Value>, String> {
+    let v = get_json(&state, "/images/models").await?;
+    Ok(trim_image_models(&v))
+}
+
+#[tauri::command]
+async fn generate_image(
+    state: State<'_, AppState>,
+    model: String,
+    prompt: String,
+) -> Result<Value, String> {
+    let key = state.key()?;
+    let body = image_request_body(&model, &prompt)
+        .ok_or_else(|| "model and prompt are required".to_string())?;
+    let v = post_json_with_key(&state, "/images", &key, &body).await?;
+    Ok(json!({"images": trim_images(&v)}))
+}
+
+#[tauri::command]
+async fn video_models(state: State<'_, AppState>) -> Result<Vec<Value>, String> {
+    let v = get_json(&state, "/videos/models").await?;
+    Ok(trim_video_models(&v))
+}
+
+#[tauri::command]
+async fn generate_video(
+    state: State<'_, AppState>,
+    model: String,
+    prompt: String,
+) -> Result<Value, String> {
+    let key = state.key()?;
+    let body = video_request_body(&model, &prompt)
+        .ok_or_else(|| "model and prompt are required".to_string())?;
+    let v = post_json_with_key(&state, "/videos", &key, &body).await?;
+    Ok(trim_video_submit(&v))
+}
+
+#[tauri::command]
+async fn video_status(state: State<'_, AppState>, id: String) -> Result<Value, String> {
+    let key = state.key()?;
+    let path = video_status_path(&id).ok_or_else(|| "invalid video id".to_string())?;
+    let v = get_json_no_redirect(&state, &path, &key).await?;
+    Ok(trim_video_status(&v))
 }
 
 #[tauri::command]
@@ -654,6 +743,11 @@ pub fn run() {
             cancel_chat,
             transcribe,
             speak,
+            image_models,
+            generate_image,
+            video_models,
+            generate_video,
+            video_status,
             crate::share_target::take_pending_share,
             get_pending_shortcut,
             clear_shortcut,

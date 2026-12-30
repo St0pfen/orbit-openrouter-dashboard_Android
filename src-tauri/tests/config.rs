@@ -101,6 +101,27 @@ fn app_config_has_non_empty_csp() {
 }
 
 #[test]
+fn app_config_csp_allows_remote_media() {
+    let config = load_json("tauri.conf.json");
+    let csp = config["app"]["security"]["csp"]
+        .as_str()
+        .expect("app.security.csp must be a string");
+    let directive = |name: &str| {
+        csp.split(';')
+            .map(str::trim)
+            .find(|d| d.starts_with(name))
+            .unwrap_or_else(|| panic!("csp directive {name} missing in {csp}"))
+    };
+    let img = directive("img-src");
+    assert!(img.split_whitespace().any(|t| t == "https:"), "{img}");
+    assert!(img.split_whitespace().any(|t| t == "data:"), "{img}");
+    let media = directive("media-src");
+    assert!(media.split_whitespace().any(|t| t == "https:"), "{media}");
+    assert!(media.split_whitespace().any(|t| t == "data:"), "{media}");
+    assert!(media.split_whitespace().any(|t| t == "blob:"), "{media}");
+}
+
+#[test]
 fn identifier_matches_gradle_application_id() {
     let config = load_json("tauri.conf.json");
     let identifier = config["identifier"]

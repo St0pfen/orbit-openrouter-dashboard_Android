@@ -292,6 +292,93 @@ async fn mock_speech(State(()): State<()>, h: HeaderMap, Json(body): Json<Value>
     ([(header::CONTENT_TYPE, "audio/mpeg")], b"ID3".to_vec()).into_response()
 }
 
+async fn mock_image_models(State(()): State<()>, h: HeaderMap) -> Response {
+    if !authorized(&h) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    Json(json!({"data": [
+        {"id": "img/one", "name": "Img One", "description": "image model", "extra": "ignored"}
+    ]}))
+    .into_response()
+}
+
+async fn mock_generate_image(State(()): State<()>, h: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !authorized(&h) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if body["model"] != json!("img/one") || body["prompt"] != json!("a cat") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": "bad image request"}})),
+        )
+            .into_response();
+    }
+    Json(json!({"data": [
+        {"url": "https://cdn.example/a.png"},
+        {"b64_json": "QUJD"},
+        {"url": ""},
+        {"extra": "ignored"}
+    ]}))
+    .into_response()
+}
+
+async fn mock_video_models(State(()): State<()>, h: HeaderMap) -> Response {
+    if !authorized(&h) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    Json(json!({"data": [
+        {"id": "vid/one", "name": "Vid One", "description": "video model", "extra": "ignored"}
+    ]}))
+    .into_response()
+}
+
+async fn mock_generate_video(State(()): State<()>, h: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !authorized(&h) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if body["model"] != json!("vid/one") || body["prompt"] != json!("a clip") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": "bad video request"}})),
+        )
+            .into_response();
+    }
+    Json(json!({
+        "id": "vid_123",
+        "status": "queued",
+        "polling_url": "supplied-by-mock",
+        "extra": "ignored"
+    }))
+    .into_response()
+}
+
+async fn mock_video_status(
+    State(()): State<()>,
+    h: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    if !authorized(&h) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    match id.as_str() {
+        "vid_123" => Json(json!({"id": "vid_123", "status": "in_progress", "extra": "ignored"})).into_response(),
+        "vid_done" => Json(json!({
+            "id": "vid_done",
+            "status": "completed",
+            "unsigned_urls": ["https://cdn.example/v.mp4"],
+            "extra": "ignored"
+        }))
+        .into_response(),
+        "vid_fail" => Json(json!({
+            "id": "vid_fail",
+            "status": "failed",
+            "error": {"message": "bad prompt"}
+        }))
+        .into_response(),
+        _ => (StatusCode::NOT_FOUND, Json(json!({"error": {"message": "not found"}}))).into_response(),
+    }
+}
+
 async fn mock_generation_feedback(
     State(()): State<()>,
     h: HeaderMap,
@@ -397,6 +484,11 @@ async fn spawn_mock() -> String {
         .route("/chat/completions", post(mock_chat))
         .route("/audio/transcriptions", post(mock_transcriptions))
         .route("/audio/speech", post(mock_speech))
+        .route("/images/models", get(mock_image_models))
+        .route("/images", post(mock_generate_image))
+        .route("/videos/models", get(mock_video_models))
+        .route("/videos", post(mock_generate_video))
+        .route("/videos/{id}", get(mock_video_status))
         .layer(DefaultBodyLimit::max(20 * 1024 * 1024))
         .with_state(());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -427,6 +519,19 @@ async fn api_requires_token() {
         ("GET", "/api/models", None),
         ("GET", "/api/endpoints?model=m%2Fone", None),
         ("GET", "/api/key", None),
+        ("GET", "/api/images/models", None),
+        ("GET", "/api/videos/models", None),
+        ("GET", "/api/videos/vid_123", None),
+        (
+            "POST",
+            "/api/images",
+            Some(json!({"model": "img/one", "prompt": "a cat"})),
+        ),
+        (
+            "POST",
+            "/api/videos",
+            Some(json!({"model": "vid/one", "prompt": "a clip"})),
+        ),
         (
             "POST",
             "/api/chat",
@@ -461,17 +566,19 @@ async fn models_returns_trimmed_list() {
     keys.sort();
     assert_eq!(
         keys,
-        vec!["completion", "context_length", "id", "input_modalities", "name", "prompt", "request"]
+        vec!["completion", "context_length", "id", "input_modalities", "name", "output_modalities", "prompt", "request"]
     );
     assert_eq!(
         models[0],
         json!({
             "id": "m/one", "name": "Model One", "context_length": 128000,
-            "prompt": 0.000001, "completion": 0.000002, "request": 0.0, "input_modalities": ["text", "image"]
+            "prompt": 0.000001, "completion": 0.000002, "request": 0.0,
+            "input_modalities": ["text", "image"], "output_modalities": ["text"]
         })
     );
     assert_eq!(models[1]["prompt"], json!(0.0));
     assert_eq!(models[1]["request"], json!(0.0));
+    assert_eq!(models[1]["output_modalities"], json!([]));
 }
 
 #[tokio::test]
@@ -1014,6 +1121,8 @@ async fn security_headers_are_set_on_all_responses() {
         assert!(csp.contains("base-uri 'none'"), "{csp}");
         assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
         assert!(csp.contains("form-action 'self'"), "{csp}");
+        assert!(csp.contains("img-src 'self' data: https:"), "{csp}");
+        assert!(csp.contains("media-src 'self' data: https:"), "{csp}");
         assert_eq!(h[header::CACHE_CONTROL], "no-store", "{uri}");
     }
 }
@@ -1205,6 +1314,121 @@ async fn transcribe_rejects_invalid_audio_without_upstream() {
     let resp = app.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     assert_eq!(body_json(resp).await, json!({"error": "invalid audio data"}));
+}
+
+#[tokio::test]
+async fn image_models_and_generate_image_are_trimmed() {
+    let app = test_app().await;
+    let req = Request::builder()
+        .uri("/api/images/models")
+        .header("x-access-token", TOKEN)
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(resp).await,
+        json!([{"id": "img/one", "name": "Img One", "description": "image model"}])
+    );
+
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/images")
+        .header("x-access-token", TOKEN)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"model": "img/one", "prompt": "  a cat  "}).to_string()))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(resp).await,
+        json!({"images": ["https://cdn.example/a.png", "data:image/png;base64,QUJD"]})
+    );
+}
+
+#[tokio::test]
+async fn generate_image_rejects_blank_prompt_and_non_json() {
+    let app = test_app().await;
+    for body in [json!({"model": "img/one", "prompt": "   "}), json!({"model": "", "prompt": "a cat"})] {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/images")
+            .header("x-access-token", TOKEN)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(resp).await, json!({"error": "model and prompt are required"}));
+    }
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/images")
+        .header("x-access-token", TOKEN)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from("{not json"))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(body_json(resp).await["error"].is_string());
+}
+
+#[tokio::test]
+async fn video_models_submit_and_status_are_trimmed() {
+    let app = test_app().await;
+    let req = Request::builder()
+        .uri("/api/videos/models")
+        .header("x-access-token", TOKEN)
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(resp).await,
+        json!([{"id": "vid/one", "name": "Vid One", "description": "video model"}])
+    );
+
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/videos")
+        .header("x-access-token", TOKEN)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"model": "vid/one", "prompt": "a clip"}).to_string()))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_json(resp).await, json!({"id": "vid_123", "status": "queued"}));
+
+    let get_status = |id: &str| {
+        let app = app.clone();
+        let id = id.to_string();
+        async move {
+            let req = Request::builder()
+                .uri(format!("/api/videos/{id}"))
+                .header("x-access-token", TOKEN)
+                .body(Body::empty())
+                .unwrap();
+            app.oneshot(req).await.unwrap()
+        }
+    };
+    let resp = get_status("vid_123").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_json(resp).await, json!({"status": "in_progress"}));
+
+    let resp = get_status("vid_done").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(resp).await,
+        json!({"status": "completed", "video_url": "https://cdn.example/v.mp4"})
+    );
+
+    let resp = get_status("vid_fail").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_json(resp).await, json!({"status": "failed", "error": "bad prompt"}));
+
+    let resp = get_status("bad%20id").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(resp).await, json!({"error": "invalid video id"}));
 }
 
 #[tokio::test]
