@@ -2,7 +2,7 @@ use crate::keystore::{clear_key as remove_key_file, read_key, validate_key, writ
 use crate::stream_logic::{error_message, pump, CancelToken, StreamEvent};
 use futures_util::StreamExt;
 use openrouter_mobile::openrouter::{
-    trim_activity, trim_credits, trim_generation, trim_key, trim_models,
+    chat_request_body, trim_activity, trim_credits, trim_generation, trim_key, trim_models,
 };
 use openrouter_mobile::{REQUEST_TIMEOUT, STREAM_HANDSHAKE_TIMEOUT};
 use serde_json::{json, Value};
@@ -206,13 +206,7 @@ async fn chat(
     on_event: Channel<StreamEvent>,
 ) -> Result<(), String> {
     let key = state.key()?;
-    let mut body = json!({"model": model, "messages": messages, "stream": true});
-    if let Some(t) = temperature {
-        body["temperature"] = json!(t);
-    }
-    if let Some(m) = max_tokens {
-        body["max_tokens"] = json!(m);
-    }
+    let body = chat_request_body(&model, &messages, temperature, max_tokens);
     let cancel = Arc::new(CancelToken::new());
     state
         .cancels

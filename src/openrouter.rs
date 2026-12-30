@@ -168,6 +168,29 @@ pub fn parse_event(line: &str) -> Vec<SseEvent> {
     vec![SseEvent::Delta { content, reasoning, id }]
 }
 
+/// Build the upstream /chat/completions request body for a streaming chat.
+/// Always asks for usage in the final SSE chunk.
+pub fn chat_request_body(
+    model: &str,
+    messages: &[Value],
+    temperature: Option<f64>,
+    max_tokens: Option<u32>,
+) -> Value {
+    let mut body = json!({
+        "model": model,
+        "messages": messages,
+        "stream": true,
+        "stream_options": {"include_usage": true},
+    });
+    if let Some(t) = temperature {
+        body["temperature"] = json!(t);
+    }
+    if let Some(m) = max_tokens {
+        body["max_tokens"] = json!(m);
+    }
+    body
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,6 +373,25 @@ mod tests {
                 }
             ]
         );
+    }
+
+    #[test]
+    fn chat_body_requests_stream_usage() {
+        let msgs = vec![json!({"role": "user", "content": "hi"})];
+        let body = chat_request_body("m/one", &msgs, None, None);
+        assert_eq!(
+            body,
+            json!({
+                "model": "m/one",
+                "messages": msgs,
+                "stream": true,
+                "stream_options": {"include_usage": true}
+            })
+        );
+        let opts = chat_request_body("m/one", &msgs, Some(0.5), Some(64));
+        assert_eq!(opts["temperature"], json!(0.5));
+        assert_eq!(opts["max_tokens"], json!(64));
+        assert_eq!(opts["stream_options"]["include_usage"], json!(true));
     }
 
     #[test]

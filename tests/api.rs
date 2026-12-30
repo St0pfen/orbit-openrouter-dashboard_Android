@@ -68,6 +68,13 @@ async fn mock_chat(State(()): State<()>, h: HeaderMap, Json(body): Json<Value>) 
         return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": "bad request"}})))
             .into_response();
     }
+    if body["stream_options"]["include_usage"] != json!(true) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": "missing stream_options.include_usage"}})),
+        )
+            .into_response();
+    }
     if body["model"] == "bad" {
         return (
             StatusCode::BAD_REQUEST,

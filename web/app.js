@@ -671,6 +671,7 @@ function logRowText(e) {
   const p = (n) => String(n).padStart(2, '0');
   const when = p(d.getDate()) + '.' + p(d.getMonth() + 1) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
   const parts = [when, e.model || ''];
+  if (e.cancelled) parts.push('cancelled');
   if (e.tokens != null) parts.push(e.tokens + ' tok');
   if (e.cost != null) parts.push(money(e.cost));
   return parts.filter(Boolean).join(' · ');
@@ -743,6 +744,7 @@ async function renderLogDetail(body, e) {
   body.append(logSection('Reply', e.reply));
   if (e.reasoning) body.append(logSection('Reasoning', e.reasoning));
   const meta = [];
+  if (e.cancelled) meta.push('cancelled');
   if (e.tokens != null) meta.push(e.tokens + ' tok');
   if (e.cost != null) meta.push(money(e.cost));
   if (e.ms != null) meta.push(e.ms + ' ms');
@@ -989,7 +991,12 @@ async function send() {
       const res = await fetch('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...hdr() },
-        body: JSON.stringify({ model, messages: payload }),
+        body: JSON.stringify({
+          model,
+          messages: payload,
+          stream: true,
+          stream_options: { include_usage: true },
+        }),
         signal: abort.signal,
       });
       if (res.status === 401) { const err = new Error('unauthorized'); err.unauthorized = true; throw err; }
@@ -1043,14 +1050,19 @@ async function send() {
     msg.streaming = false;
     setStreaming(false);
     if (!failed) {
-      const hasContent = !!(msg.content || msg.reasoning);
+      const shouldLog = LogLib.shouldLogStream({
+        content: msg.content,
+        reasoning: msg.reasoning,
+        usage: msg.usage,
+        failed,
+      });
       if (!msg.content && !msg.reasoning) msg.content = '(no content)';
       save();
       // Repaint the finished bubble in place so the scroll position is kept.
       if (node.isConnected) paint(node, msg);
       else render();
       refreshKey();
-      if (!streamCancelled && hasContent) {
+      if (shouldLog) {
         addLog({
           id: streamGenId,
           ts: Date.now(),
@@ -1061,6 +1073,7 @@ async function send() {
           tokens: msg.usage && msg.usage.total_tokens != null ? msg.usage.total_tokens : null,
           cost: msg.usage && msg.usage.cost != null ? msg.usage.cost : null,
           ms: Date.now() - startedAt,
+          ...(streamCancelled ? { cancelled: true } : {}),
         });
         if (sheet.open && sheetMode === 'logs' && !activeLog) fillSheet();
       }
