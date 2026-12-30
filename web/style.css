@@ -527,6 +527,21 @@ dialog::backdrop {
   font-size: 13px;
   z-index: 10;
 }
+.notice.info { color: var(--fg); }
+.notice-action {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 2px 8px;
+  min-height: 28px;
+  border: 1px solid var(--control-border);
+  border-radius: 8px;
+  background: var(--glass);
+  color: var(--accent);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
 .credits-big {
   margin: 8px 6px 6px;
   padding: 14px 12px 12px;
@@ -640,6 +655,68 @@ dialog::backdrop {
   cursor: pointer;
 }
 .row[role="button"] { user-select: none; }
+
+/* ---- chat management ---- */
+.chat-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.chat-main { flex: 1; min-width: 0; }
+.chat-actions { flex: none; display: flex; align-items: center; gap: 2px; }
+.chat-act {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 40px;
+  min-height: 44px;
+  padding: 4px 6px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 15px;
+  cursor: pointer;
+}
+.chat-act.on { color: #b45309; }
+.chat-act.del { color: var(--err); }
+.rename-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 2px 8px;
+}
+.rename-form input {
+  flex: 1;
+  min-width: 0;
+  padding: 9px 12px;
+  min-height: 44px;
+  border: 1px solid var(--control-border);
+  border-radius: 10px;
+  background: var(--glass);
+  color: var(--fg);
+  font: inherit;
+  font-size: 16px;
+}
+.rename-form button {
+  flex: none;
+  min-height: 44px;
+  padding: 8px 12px;
+  border: 1px solid var(--control-border);
+  border-radius: 10px;
+  background: var(--glass);
+  color: var(--fg);
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+}
+.rename-form button[type="submit"] {
+  border-color: transparent;
+  background: var(--user);
+  color: var(--user-fg);
+  font-weight: 600;
+}
 .section-title {
   padding: 10px 10px 2px;
   font-size: 11px;

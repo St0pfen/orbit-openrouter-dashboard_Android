@@ -30,14 +30,39 @@ document.addEventListener('click', (e) => {
   const url = a.getAttribute('href');
   if (MDLib.safeUrl(url)) MDLib.openExternal(url);
 });
-let noticeTimer = null;
-function notice(msg) {
+let noticeTimer = null, noticeAction = null;
+function hideNotice() {
+  const el = $('#notice');
+  clearTimeout(noticeTimer);
+  noticeTimer = null;
+  noticeAction = null;
+  if (el) {
+    el.hidden = true;
+    el.textContent = '';
+    el.classList.remove('info');
+  }
+}
+function notice(msg, action, kind) {
   const el = $('#notice');
   if (!el) return;
   el.textContent = msg;
+  el.classList.toggle('info', kind === 'info');
+  noticeAction = action || null;
+  if (action) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'notice-action';
+    btn.textContent = action.label || 'Undo';
+    btn.onclick = () => {
+      const fn = action.onAction;
+      hideNotice();
+      if (typeof fn === 'function') fn();
+    };
+    el.append(' ', btn);
+  }
   el.hidden = false;
   clearTimeout(noticeTimer);
-  noticeTimer = setTimeout(() => { el.hidden = true; }, 5000);
+  noticeTimer = setTimeout(hideNotice, 5000);
 }
 const QUOTA_MSG = 'Device storage is full — some data could not be saved.';
 let liveTimer = null;
@@ -83,8 +108,16 @@ function save() {
 }
 function cur() {
   let c = convs.find((c) => c.id === curId);
-  if (!c) { c = { id: Date.now().toString(36), messages: [] }; convs.unshift(c); curId = c.id; save(); }
+  if (!c) {
+    c = { id: Date.now().toString(36), title: '', pinned: false, updatedAt: Date.now(), messages: [] };
+    convs.unshift(c);
+    curId = c.id;
+    save();
+  }
   return c;
+}
+function isEmptyChat(c) {
+  return !c || !Array.isArray(c.messages) || c.messages.length === 0;
 }
 
 // ---- rendering ----
@@ -364,16 +397,18 @@ function toggleFav(id) {
   if (i >= 0) favs.splice(i, 1); else favs.push(id);
   StorageLib.write(localStorage, FAVS_KEY, JSON.stringify(favs), () => notice(QUOTA_MSG));
 }
-let sheetOpener = null;
+let sheetOpener = null, renamingId = null;
 function openSheet(title, mode) {
   if (!sheet.open) sheetOpener = document.activeElement;
   sheetMode = mode;
   activeLog = null;
+  renamingId = null;
   $('#sheetTitle').textContent = title;
   const search = $('#search');
-  search.hidden = mode !== 'models' && mode !== 'logs';
-  search.placeholder = mode === 'logs' ? 'Search logs…' : 'Search models…';
-  search.setAttribute('aria-label', mode === 'logs' ? 'Search logs' : 'Search models');
+  const searchable = mode === 'models' || mode === 'logs' || mode === 'chats';
+  search.hidden = !searchable;
+  search.placeholder = mode === 'logs' ? 'Search logs…' : mode === 'chats' ? 'Search chats…' : 'Search models…';
+  search.setAttribute('aria-label', mode === 'logs' ? 'Search logs' : mode === 'chats' ? 'Search chats' : 'Search models');
   search.value = '';
   debouncedSearch.cancel();
   fillSheet();
@@ -507,19 +542,153 @@ function fillSheet() {
       k.onclick = () => { sheet.close(); showToken(loadMeta); };
       body.append(k);
     }
-    for (const c of convs) {
-      const b = document.createElement('button');
-      b.className = 'row' + (c.id === curId ? ' selected' : '');
-      const first = c.messages.find((m) => m.role === 'user');
-      const title = ModelLib.contentText(first ? first.content : '').slice(0, 60) || 'Empty chat';
-      b.append(div('name', title), div('row-sub', c.messages.length + ' messages'));
-      b.onclick = () => {
-        if (!chatMutable()) return;
-        curId = c.id; save(); render(); sheet.close();
-      };
-      body.append(b);
-    }
+    renderChats(body);
   }
+}
+
+function renderRenameForm(body, c) {
+  const form = document.createElement('form');
+  form.className = 'rename-form';
+  const field = document.createElement('input');
+  field.type = 'text';
+  field.value = typeof c.title === 'string' ? c.title : '';
+  field.placeholder = ChatLib.chatTitle(c);
+  field.maxLength = 80;
+  field.autocomplete = 'off';
+  field.setAttribute('aria-label', 'Chat title');
+  const saveBtn = document.createElement('button');
+  saveBtn.type = 'submit';
+  saveBtn.textContent = 'Save';
+  const cancelBtn = document.createElement('button');
+  cancelBtn.type = 'button';
+  cancelBtn.textContent = 'Cancel';
+  cancelBtn.onclick = () => { renamingId = null; fillSheet(); };
+  field.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { e.preventDefault(); renamingId = null; fillSheet(); }
+  });
+  form.onsubmit = (e) => {
+    e.preventDefault();
+    if (!chatMutable()) return;
+    if (!convs.some((x) => x && x.id === c.id)) { renamingId = null; fillSheet(); return; }
+    c.title = field.value.trim().slice(0, 80);
+    renamingId = null;
+    save();
+    fillSheet();
+  };
+  form.append(field, saveBtn, cancelBtn);
+  body.append(form);
+  field.focus();
+}
+
+function renderChats(body) {
+  if (renamingId && !convs.some((c) => c && c.id === renamingId)) renamingId = null;
+  if (renamingId) renderRenameForm(body, convs.find((c) => c.id === renamingId));
+  if (!convs.length) {
+    body.append(div('sheet-note', 'No chats yet.'));
+    return;
+  }
+  const q = $('#search').value;
+  const list = ChatLib.sortChats(ChatLib.filterChats(convs, q));
+  if (!list.length) {
+    body.append(div('sheet-note', 'No matching chats.'));
+    return;
+  }
+  for (const c of list) {
+    const title = ChatLib.chatTitle(c);
+    const count = Array.isArray(c.messages) ? c.messages.length : 0;
+    const row = div('row chat-row' + (c.id === curId ? ' selected' : ''));
+    row.setAttribute('role', 'button');
+    row.tabIndex = 0;
+    if (c.id === curId) row.setAttribute('aria-current', 'true');
+    const main = div('chat-main');
+    main.append(div('name', title), div('row-sub', count + ' messages'));
+    const actions = div('chat-actions');
+    const pin = document.createElement('button');
+    pin.type = 'button';
+    const pinned = !!c.pinned;
+    pin.className = 'chat-act' + (pinned ? ' on' : '');
+    pin.textContent = pinned ? '★' : '☆';
+    pin.setAttribute('aria-label', A11yLib.chatPinLabel(title, pinned));
+    pin.setAttribute('aria-pressed', String(pinned));
+    pin.onclick = (ev) => {
+      ev.stopPropagation();
+      if (!chatMutable()) return;
+      c.pinned = !pinned;
+      save();
+      fillSheet();
+    };
+    const rename = document.createElement('button');
+    rename.type = 'button';
+    rename.className = 'chat-act';
+    rename.textContent = '✎';
+    rename.setAttribute('aria-label', 'Rename chat ' + title);
+    rename.onclick = (ev) => {
+      ev.stopPropagation();
+      if (!chatMutable()) return;
+      renamingId = c.id;
+      fillSheet();
+    };
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'chat-act del';
+    del.textContent = '✕';
+    del.setAttribute('aria-label', 'Delete chat ' + title);
+    del.onclick = (ev) => {
+      ev.stopPropagation();
+      deleteChat(c.id);
+    };
+    actions.append(pin, rename, del);
+    row.append(main, actions);
+    const open = () => selectChat(c.id);
+    row.onclick = open;
+    activateOnKey(row, open);
+    body.append(row);
+  }
+}
+
+function selectChat(id) {
+  if (!chatMutable()) return;
+  const target = convs.find((c) => c && c.id === id);
+  if (!target) return;
+  if (id !== curId) {
+    const leaving = convs.find((c) => c && c.id === curId);
+    if (leaving && isEmptyChat(leaving)) convs = ChatLib.removeConv(convs, leaving.id);
+    curId = id;
+    save();
+    render();
+  }
+  sheet.close();
+}
+
+function deleteChat(id) {
+  if (!chatMutable()) return;
+  const idx = convs.findIndex((c) => c && c.id === id);
+  if (idx < 0) return;
+  const removed = convs[idx];
+  if (!confirm('Delete this chat?')) return;
+  const wasCurrent = curId === id;
+  convs = ChatLib.removeConv(convs, id);
+  if (wasCurrent) curId = convs.length ? convs[0].id : '';
+  if (renamingId === id) renamingId = null;
+  save();
+  if (wasCurrent) render();
+  if (sheet.open && sheetMode === 'chats') fillSheet();
+  notice('Chat deleted.', {
+    label: 'Undo',
+    onAction: () => {
+      if (convs.some((c) => c && c.id === removed.id)) return;
+      if (wasCurrent) {
+        const curC = convs.find((c) => c && c.id === curId);
+        if (curC && curC.id !== removed.id && isEmptyChat(curC)) convs = ChatLib.removeConv(convs, curC.id);
+      }
+      const at = Math.min(idx, convs.length);
+      convs.splice(at, 0, removed);
+      if (wasCurrent) curId = removed.id;
+      save();
+      render();
+      if (sheet.open && sheetMode === 'chats') fillSheet();
+    },
+  }, 'info');
 }
 // ---- observability: credits / activity / logs ----
 async function fetchJson(path) {
@@ -945,9 +1114,12 @@ async function renderLogDetail(body, e) {
 
 function newChat() {
   if (!chatMutable()) return;
-  const c = { id: Date.now().toString(36), messages: [] };
+  const leaving = convs.find((c) => c && c.id === curId);
+  if (leaving && isEmptyChat(leaving)) convs = ChatLib.removeConv(convs, leaving.id);
+  const c = { id: Date.now().toString(36), title: '', pinned: false, updatedAt: Date.now(), messages: [] };
   convs.unshift(c);
   curId = c.id;
+  renamingId = null;
   pendingImages = [];
   pendingGen++;
   renderPending();
@@ -959,6 +1131,7 @@ $('#sheetClose').onclick = () => sheet.close();
 sheet.addEventListener('click', (e) => { if (e.target === sheet) sheet.close(); });
 sheet.addEventListener('close', () => {
   activeLog = null;
+  renamingId = null;
   syncBackGuard();
   if (sheetOpener && sheetOpener.isConnected && typeof sheetOpener.focus === 'function') {
     sheetOpener.focus();
@@ -1182,6 +1355,7 @@ async function send() {
   pendingGen++;
   renderPending();
   const c = cur();
+  c.updatedAt = Date.now();
   c.messages.push({ role: 'user', content });
   const payload = c.messages
     .filter((m) => m.role !== 'error')
