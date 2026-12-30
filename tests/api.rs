@@ -306,7 +306,20 @@ async fn mock_generate_image(State(()): State<()>, h: HeaderMap, Json(body): Jso
     if !authorized(&h) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    if body["model"] != json!("img/one") || body["prompt"] != json!("a cat") {
+    let model = &body["model"];
+    let ok = if model == &json!("img/one") {
+        body["prompt"] == json!("a cat") && body.get("input_references").is_none()
+    } else if model == &json!("img/ref") {
+        body["prompt"] == json!("a cat")
+            && body.get("input_references")
+                == Some(&json!([
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}},
+                    {"type": "image_url", "image_url": {"url": "https://cdn.example/src.png"}}
+                ]))
+    } else {
+        false
+    };
+    if !ok {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": {"message": "bad image request"}})),
@@ -1337,6 +1350,46 @@ async fn image_models_and_generate_image_are_trimmed() {
         .header("x-access-token", TOKEN)
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(json!({"model": "img/one", "prompt": "  a cat  "}).to_string()))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(resp).await,
+        json!({"images": ["https://cdn.example/a.png", "data:image/png;base64,QUJD"]})
+    );
+
+    // Explicit empty references must not add input_references upstream.
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/images")
+        .header("x-access-token", TOKEN)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({"model": "img/one", "prompt": "a cat", "references": []}).to_string(),
+        ))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // References are sanitized and forwarded as input_references.
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/images")
+        .header("x-access-token", TOKEN)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "model": "img/ref",
+                "prompt": "a cat",
+                "references": [
+                    " data:image/png;base64,QUJD ",
+                    "data:image/png;base64,QUJD",
+                    "https://cdn.example/src.png",
+                    "   "
+                ]
+            })
+            .to_string(),
+        ))
         .unwrap();
     let resp = app.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);

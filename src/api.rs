@@ -719,6 +719,9 @@ async fn speech(
 struct MediaRequest {
     model: String,
     prompt: String,
+    /// Source image URLs/data URLs for image editing (ignored by other media).
+    #[serde(default)]
+    references: Option<Vec<String>>,
 }
 
 fn parse_media_request(payload: Result<Json<MediaRequest>, JsonRejection>) -> Result<MediaRequest, Response> {
@@ -748,7 +751,8 @@ async fn generate_image(
         Ok(r) => r,
         Err(r) => return r,
     };
-    let Some(body) = image_request_body(&req.model, &req.prompt) else {
+    let references = req.references.unwrap_or_default();
+    let Some(body) = image_request_body(&req.model, &req.prompt, &references) else {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": "model and prompt are required"})),

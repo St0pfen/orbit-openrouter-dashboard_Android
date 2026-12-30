@@ -460,10 +460,10 @@ function fillCreateModelSheet(body) {
 }
 function syncCreateModeUi() {
   const isChat = CreateLib.isChat(mode);
-  for (const id of ['#webBtn', '#attachBtn']) {
-    const el = $(id);
-    if (el) el.hidden = !isChat;
-  }
+  const web = $('#webBtn');
+  if (web) web.hidden = !isChat;
+  const attach = $('#attachBtn');
+  if (attach) attach.hidden = !(isChat || mode === 'image');
   const mic = $('#micBtn');
   if (mic) mic.hidden = !isChat || !micSupported();
   input.placeholder = CreateLib.placeholder(mode);
@@ -558,9 +558,10 @@ function paintCreateCard(card) {
 function isUnauthorizedErr(e) {
   return !!e && (e.unauthorized || e.status === 401 || (TAURI && isAuthError(e)));
 }
-async function generateImageRequest(modelId, prompt) {
-  if (TAURI) return invoke('generate_image', { model: modelId, prompt });
-  return postJson('/api/images', { model: modelId, prompt });
+async function generateImageRequest(modelId, prompt, references) {
+  const refs = CreateLib.imageReferences(references);
+  if (TAURI) return invoke('generate_image', { model: modelId, prompt, references: refs });
+  return postJson('/api/images', { model: modelId, prompt, references: refs });
 }
 async function generateVideoRequest(modelId, prompt) {
   if (TAURI) return invoke('generate_video', { model: modelId, prompt });
@@ -621,6 +622,12 @@ async function sendCreate() {
   }
   createSeq++;
   const seq = createSeq;
+  const references = modeNow === 'image' ? pendingImages.slice() : [];
+  if (modeNow === 'image') {
+    pendingImages = [];
+    pendingGen++;
+    renderPending();
+  }
   const card = {
     id: 'c' + (++createCardSeq),
     mode: modeNow,
@@ -639,7 +646,7 @@ async function sendCreate() {
   let keepBusy = false;
   try {
     if (modeNow === 'image') {
-      const payload = await generateImageRequest(modelId, text);
+      const payload = await generateImageRequest(modelId, text, references);
       if (seq !== createSeq) return;
       const urls = CreateLib.imageUrls(payload);
       if (!urls.length) throw new Error('no image returned');

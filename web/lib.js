@@ -2198,6 +2198,20 @@ const CreateLib = {
     return out;
   },
 
+  // Sanitize attached source images for image-to-image requests: trim,
+  // drop blanks/non-strings and dedupe while preserving order.
+  imageReferences(images) {
+    const out = [];
+    if (!Array.isArray(images)) return out;
+    for (const raw of images) {
+      if (typeof raw !== 'string') continue;
+      const url = raw.trim();
+      if (!url || out.includes(url)) continue;
+      out.push(url);
+    }
+    return out;
+  },
+
   isTerminalVideoStatus(status) {
     const s = String(status == null ? '' : status).trim().toLowerCase();
     return s === 'completed' || s === 'failed' || s === 'cancelled' || s === 'expired';
