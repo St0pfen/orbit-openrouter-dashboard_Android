@@ -1544,6 +1544,32 @@ const UsageLib = {
   },
 };
 
+const CompareLib = {
+  // Models to query for one send. Compare mode adds the second model once;
+  // an empty or identical second model falls back to a single request.
+  targets(model, compareModel) {
+    const primary = String(model == null ? '' : model).trim();
+    const second = String(compareModel == null ? '' : compareModel).trim();
+    if (!primary) return [];
+    if (!second || second === primary) return [primary];
+    return [primary, second];
+  },
+
+  active(model, compareModel) {
+    return CompareLib.targets(model, compareModel).length > 1;
+  },
+
+  // Picker rows for the second model, sorted by name and never offering the
+  // primary model or malformed entries.
+  secondModelOptions(models, primaryId) {
+    const list = Array.isArray(models) ? models : [];
+    return list
+      .filter((m) => m && typeof m === 'object' && m.id && m.id !== primaryId)
+      .map((m) => ({ id: m.id, name: m.name || m.id }))
+      .sort((a, b) => String(a.name).localeCompare(String(b.name)) || String(a.id).localeCompare(String(b.id)));
+  },
+};
+
 const FormatLib = {
   money(v, digits) {
     if (v == null || v === '') return '—';
@@ -1639,6 +1665,7 @@ globalThis.BudgetLib = BudgetLib;
 globalThis.FreeQuotaLib = FreeQuotaLib;
 globalThis.UsageLib = UsageLib;
 globalThis.EndpointLib = EndpointLib;
+globalThis.CompareLib = CompareLib;
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, A11yLib, ChatLib, OptionsLib, StreamLib, RateLib, UtilLib, ImageLib, FormatLib, BudgetLib, FreeQuotaLib, UsageLib, EndpointLib };
+  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, A11yLib, ChatLib, OptionsLib, StreamLib, RateLib, UtilLib, ImageLib, FormatLib, BudgetLib, FreeQuotaLib, UsageLib, EndpointLib, CompareLib };
 }
