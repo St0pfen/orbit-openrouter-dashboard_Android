@@ -883,3 +883,15 @@ dialog::backdrop {
 .snippet-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; cursor: pointer; }
 .snippet-body { flex: 1; min-width: 0; }
 .snippet-preview { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* ---- H3 dictation / read-aloud ---- */
+.mic-btn { flex: none; min-height: 44px; }
+.mic-btn.recording { background: var(--err); color: #fff; }
+.msg-speak {
+  margin-top: 8px;
+  padding: 4px 9px;
+  font-size: 14px;
+  line-height: 1.2;
+}
+.msg-speak.speaking { background: var(--accent); color: #fff; }
+.msg-speak:disabled { opacity: .45; cursor: not-allowed; }

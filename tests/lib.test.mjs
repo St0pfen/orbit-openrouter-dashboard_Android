@@ -6,7 +6,7 @@ import path from 'node:path';
 
 const require = createRequire(import.meta.url);
 const here = path.dirname(fileURLToPath(import.meta.url));
-const { A11yLib, ActivityLib, BackLib, BudgetLib, ChatLib, EndpointLib, FormatLib, FreeQuotaLib, ImageLib, LogLib, MDLib, MetaLib, ModelLib, OptionsLib, RateLib, SseLib, StorageLib, StreamLib, UsageLib, UtilLib } = require(path.join(here, '..', 'web', 'lib.js'));
+const { A11yLib, ActivityLib, AudioLib, BackLib, BudgetLib, ChatLib, EndpointLib, FormatLib, FreeQuotaLib, ImageLib, LogLib, MDLib, MetaLib, ModelLib, OptionsLib, RateLib, SseLib, StorageLib, StreamLib, UsageLib, UtilLib } = require(path.join(here, '..', 'web', 'lib.js'));
 
 // ---- MDLib.parse ----
 
@@ -2020,4 +2020,71 @@ test('parseLine: delta annotations are surfaced', () => {
   assert.deepEqual(ev.annotations, [
     { type: 'url_citation', url_citation: { url: 'https://example.com', title: 'Example' } },
   ]);
+});
+
+
+// ---- H3 AudioLib (STT/TTS) ----
+
+test('AudioLib.parseAudioDataUrl: accepts audio data URLs and maps MIME to format', () => {
+  assert.deepEqual(AudioLib.parseAudioDataUrl('data:audio/webm;codecs=opus;base64,QUJD'), { data: 'QUJD', format: 'webm' });
+  assert.deepEqual(AudioLib.parseAudioDataUrl('data:audio/webm;base64,QUJD'), { data: 'QUJD', format: 'webm' });
+  assert.deepEqual(AudioLib.parseAudioDataUrl('data:audio/mp4;base64,QUJD'), { data: 'QUJD', format: 'm4a' });
+  assert.deepEqual(AudioLib.parseAudioDataUrl('data:audio/mpeg;base64,QUJD'), { data: 'QUJD', format: 'mp3' });
+  assert.deepEqual(AudioLib.parseAudioDataUrl('data:audio/ogg;base64,QUJD'), { data: 'QUJD', format: 'ogg' });
+  assert.deepEqual(AudioLib.parseAudioDataUrl('data:audio/wav;base64,QUJD'), { data: 'QUJD', format: 'wav' });
+  assert.deepEqual(AudioLib.parseAudioDataUrl('data:audio/x-wav;base64,QUJD'), { data: 'QUJD', format: 'wav' });
+});
+
+test('AudioLib.parseAudioDataUrl: rejects non-audio, non-base64 and malformed payloads', () => {
+  for (const bad of [
+    '', null, undefined, 42,
+    'https://example.com/a.webm',
+    'data:image/png;base64,QUJD',
+    'data:audio/webm,QUJD',
+    'data:audio/webm;base64,',
+    'data:audio/webm;base64,not base64!',
+    'data:text/plain;base64,QUJD',
+    'QUJD',
+  ]) {
+    assert.equal(AudioLib.parseAudioDataUrl(bad), null, `expected null for ${JSON.stringify(bad)}`);
+  }
+});
+
+test('AudioLib.buildSttBody: builds OpenRouter transcription JSON from a data URL', () => {
+  const body = AudioLib.buildSttBody('data:audio/webm;base64,QUJD');
+  assert.deepEqual(body, {
+    model: 'openai/whisper-1',
+    input_audio: { data: 'QUJD', format: 'webm' },
+  });
+  const custom = AudioLib.buildSttBody('data:audio/mpeg;base64,QUJD', { model: 'openai/whisper-large-v3-turbo' });
+  assert.equal(custom.model, 'openai/whisper-large-v3-turbo');
+  assert.equal(custom.input_audio.format, 'mp3');
+  assert.equal(AudioLib.buildSttBody('not audio'), null);
+  assert.deepEqual(AudioLib.buildSttBody({ data: 'QUJD', format: 'wav' }), {
+    model: 'openai/whisper-1',
+    input_audio: { data: 'QUJD', format: 'wav' },
+  });
+});
+
+test('AudioLib.buildTtsBody: builds speech JSON with defaults and trims input', () => {
+  assert.deepEqual(AudioLib.buildTtsBody('  Hello world  '), {
+    model: 'openai/gpt-4o-mini-tts',
+    voice: 'alloy',
+    input: 'Hello world',
+    response_format: 'mp3',
+  });
+  const custom = AudioLib.buildTtsBody('Hi', { model: 'mistralai/voxtral-mini-tts-2603', voice: 'en_paul_neutral', format: 'mp3' });
+  assert.equal(custom.model, 'mistralai/voxtral-mini-tts-2603');
+  assert.equal(custom.voice, 'en_paul_neutral');
+  assert.equal(custom.response_format, 'mp3');
+  assert.equal(AudioLib.buildTtsBody(''), null);
+  assert.equal(AudioLib.buildTtsBody('   '), null);
+  assert.equal(AudioLib.buildTtsBody(null), null);
+});
+
+test('AudioLib.audioDataUrl: builds a data URL for playback', () => {
+  assert.equal(AudioLib.audioDataUrl('SUQz', 'audio/mpeg'), 'data:audio/mpeg;base64,SUQz');
+  assert.equal(AudioLib.audioDataUrl('SUQz'), 'data:audio/mpeg;base64,SUQz');
+  assert.equal(AudioLib.audioDataUrl('', 'audio/mpeg'), null);
+  assert.equal(AudioLib.audioDataUrl(null), null);
 });

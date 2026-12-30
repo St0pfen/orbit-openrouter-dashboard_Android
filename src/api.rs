@@ -1,7 +1,8 @@
 use crate::http_error::format_http_error;
 use crate::openrouter::{
-    chat_request_body, endpoint_path, trim_activity, trim_credits, trim_endpoints,
-    trim_generation, trim_key, trim_models, web_search_tools, ChatOptions,
+    base64_encode, chat_request_body, endpoint_path, speech_request_body, transcription_request_body,
+    trim_activity, trim_credits, trim_endpoints, trim_generation, trim_key, trim_models,
+    web_search_tools, ChatOptions,
 };
 use crate::AppState;
 use axum::body::Body;
@@ -27,7 +28,7 @@ pub const CHAT_BODY_LIMIT: usize = 16 * 1024 * 1024;
 /// Upper bound for buffered upstream JSON GET responses.
 pub const MAX_JSON_GET_BYTES: usize = 10 * 1024 * 1024;
 
-const PREVIEW_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
+const PREVIEW_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
 
 pub fn router(state: AppState) -> Router {
     let api = Router::new()
@@ -40,6 +41,14 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/chat",
             post(chat).layer(DefaultBodyLimit::max(CHAT_BODY_LIMIT)),
+        )
+        .route(
+            "/transcribe",
+            post(transcribe).layer(DefaultBodyLimit::max(CHAT_BODY_LIMIT)),
+        )
+        .route(
+            "/speech",
+            post(speech).layer(DefaultBodyLimit::max(CHAT_BODY_LIMIT)),
         )
         .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
     let statics = Router::new()
@@ -414,6 +423,136 @@ async fn chat(
         out.headers_mut().insert("x-generation-id", gen_id);
     }
     out
+}
+
+
+#[derive(Deserialize)]
+struct TranscribeRequest {
+    audio: String,
+    model: Option<String>,
+}
+
+/// POST /api/transcribe — audio data URL -> OpenRouter STT -> { text }.
+async fn transcribe(
+    State(st): State<AppState>,
+    payload: Result<Json<TranscribeRequest>, JsonRejection>,
+) -> Response {
+    let req = match payload {
+        Ok(Json(req)) => req,
+        Err(rejection) => {
+            let status = rejection.status();
+            return (status, Json(json!({"error": rejection.body_text()}))).into_response();
+        }
+    };
+    let Some(body) = transcription_request_body(&req.audio, req.model.as_deref()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid audio data"})),
+        )
+            .into_response();
+    };
+    let resp = match st
+        .client
+        .post(format!("{}/audio/transcriptions", st.base_url))
+        .bearer_auth(&st.api_key)
+        .json(&body)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return upstream_failed(e),
+    };
+    let status = passthrough_status(resp.status().as_u16());
+    let retry_after = resp
+        .headers()
+        .get(header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let bytes = match read_limited(resp, MAX_JSON_GET_BYTES).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    if !status.is_success() {
+        return upstream_error(status, retry_after, &bytes);
+    }
+    let v: Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(_) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": "invalid upstream response"})),
+            )
+                .into_response()
+        }
+    };
+    let mut out = json!({"text": v["text"].as_str().unwrap_or("")});
+    if !v["usage"].is_null() {
+        out["usage"] = v["usage"].clone();
+    }
+    Json(out).into_response()
+}
+
+#[derive(Deserialize)]
+struct SpeechRequest {
+    input: String,
+    model: Option<String>,
+    voice: Option<String>,
+}
+
+/// POST /api/speech — text -> OpenRouter TTS raw audio -> base64 JSON.
+async fn speech(
+    State(st): State<AppState>,
+    payload: Result<Json<SpeechRequest>, JsonRejection>,
+) -> Response {
+    let req = match payload {
+        Ok(Json(req)) => req,
+        Err(rejection) => {
+            let status = rejection.status();
+            return (status, Json(json!({"error": rejection.body_text()}))).into_response();
+        }
+    };
+    let Some(body) = speech_request_body(&req.input, req.model.as_deref(), req.voice.as_deref()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "empty input"})),
+        )
+            .into_response();
+    };
+    let resp = match st
+        .client
+        .post(format!("{}/audio/speech", st.base_url))
+        .bearer_auth(&st.api_key)
+        .json(&body)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return upstream_failed(e),
+    };
+    let status = passthrough_status(resp.status().as_u16());
+    let retry_after = resp
+        .headers()
+        .get(header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let content_type = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("audio/mpeg")
+        .to_string();
+    let bytes = match read_limited(resp, MAX_JSON_GET_BYTES).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    if !status.is_success() {
+        return upstream_error(status, retry_after, &bytes);
+    }
+    Json(json!({
+        "audio_base64": base64_encode(&bytes),
+        "content_type": content_type,
+    }))
+    .into_response()
 }
 
 #[cfg(test)]

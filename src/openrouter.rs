@@ -355,6 +355,100 @@ pub fn chat_request_body(model: &str, messages: &[Value], opts: &ChatOptions) ->
     body
 }
 
+
+/// Default STT/TTS models used by the compose dictation and read-aloud buttons.
+pub const DEFAULT_STT_MODEL: &str = "openai/whisper-1";
+pub const DEFAULT_TTS_MODEL: &str = "openai/gpt-4o-mini-tts";
+pub const DEFAULT_TTS_VOICE: &str = "alloy";
+
+/// Maps a recorded audio MIME type to the format name the transcription API expects.
+fn audio_format_from_mime(mime: &str) -> Option<&'static str> {
+    match mime.trim().to_ascii_lowercase().as_str() {
+        "audio/webm" => Some("webm"),
+        "audio/ogg" => Some("ogg"),
+        "audio/mp4" | "audio/x-m4a" | "audio/m4a" => Some("m4a"),
+        "audio/mpeg" | "audio/mp3" => Some("mp3"),
+        "audio/wav" | "audio/x-wav" | "audio/wave" => Some("wav"),
+        "audio/aac" => Some("aac"),
+        "audio/flac" | "audio/x-flac" => Some("flac"),
+        _ => None,
+    }
+}
+
+fn is_base64(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
+}
+
+/// Parses a `data:audio/...;base64,...` URL into `(format, base64 data)`.
+pub fn parse_audio_data_url(url: &str) -> Option<(String, String)> {
+    let raw = url.trim();
+    let rest = raw.strip_prefix("data:")?;
+    let (header, data) = rest.split_once(',')?;
+    let mut parts = header.split(';');
+    let mime = parts.next()?;
+    if !parts.any(|p| p.trim().eq_ignore_ascii_case("base64")) {
+        return None;
+    }
+    let format = audio_format_from_mime(mime)?;
+    let data: String = data.chars().filter(|c| !c.is_whitespace()).collect();
+    if !is_base64(&data) {
+        return None;
+    }
+    Some((format.to_string(), data))
+}
+
+/// Builds the upstream /audio/transcriptions JSON body from an audio data URL.
+pub fn transcription_request_body(audio_data_url: &str, model: Option<&str>) -> Option<Value> {
+    let (format, data) = parse_audio_data_url(audio_data_url)?;
+    let model = model.map(str::trim).filter(|m| !m.is_empty()).unwrap_or(DEFAULT_STT_MODEL);
+    Some(json!({
+        "model": model,
+        "input_audio": { "data": data, "format": format },
+    }))
+}
+
+/// Builds the upstream /audio/speech JSON body.
+pub fn speech_request_body(input: &str, model: Option<&str>, voice: Option<&str>) -> Option<Value> {
+    let input = input.trim();
+    if input.is_empty() {
+        return None;
+    }
+    let model = model.map(str::trim).filter(|m| !m.is_empty()).unwrap_or(DEFAULT_TTS_MODEL);
+    let voice = voice.map(str::trim).filter(|v| !v.is_empty()).unwrap_or(DEFAULT_TTS_VOICE);
+    Some(json!({
+        "model": model,
+        "voice": voice,
+        "input": input,
+        "response_format": "mp3",
+    }))
+}
+
+/// Standard base64 encoding (no line breaks) for returning audio bytes as JSON.
+pub fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -648,5 +742,56 @@ mod tests {
             parse_event("data: {\"choices\":[],\"annotations\":[{\"url\":\"https://a.test\"}]}"),
             vec![SseEvent::Annotations(json!([{"url": "https://a.test"}]))]
         );
+    }
+
+    #[test]
+    fn audio_data_url_parsing_and_body_builders() {
+        assert_eq!(
+            parse_audio_data_url("data:audio/webm;codecs=opus;base64,QUJD"),
+            Some(("webm".to_string(), "QUJD".to_string()))
+        );
+        assert_eq!(parse_audio_data_url("data:image/png;base64,QUJD"), None);
+        assert_eq!(parse_audio_data_url("data:audio/webm,QUJD"), None);
+        assert_eq!(parse_audio_data_url("data:audio/webm;base64,"), None);
+        assert_eq!(parse_audio_data_url("QUJD"), None);
+
+        assert_eq!(
+            transcription_request_body("data:audio/mp4;base64,QUJD", None),
+            Some(json!({
+                "model": "openai/whisper-1",
+                "input_audio": {"data": "QUJD", "format": "m4a"}
+            }))
+        );
+        assert_eq!(
+            transcription_request_body("data:audio/mpeg;base64,QUJD", Some("openai/whisper-large-v3-turbo"))
+                .unwrap()["model"],
+            json!("openai/whisper-large-v3-turbo")
+        );
+        assert_eq!(transcription_request_body("nope", None), None);
+
+        assert_eq!(
+            speech_request_body("  Hello  ", None, None),
+            Some(json!({
+                "model": "openai/gpt-4o-mini-tts",
+                "voice": "alloy",
+                "input": "Hello",
+                "response_format": "mp3"
+            }))
+        );
+        assert_eq!(speech_request_body("   ", None, None), None);
+        assert_eq!(
+            speech_request_body("Hi", Some("elevenlabs/eleven-v3"), Some("george")).unwrap()["voice"],
+            json!("george")
+        );
+    }
+
+    #[test]
+    fn base64_encodes_with_standard_padding() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"ID3"), "SUQz");
+        assert_eq!(base64_encode(&[0, 255, 128, 1]), "AP+AAQ==");
     }
 }
