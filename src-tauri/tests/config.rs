@@ -135,3 +135,55 @@ fn gradle_version_fallbacks_match_tauri_version() {
         "build.gradle.kts versionCode fallback must be 1000"
     );
 }
+
+// ---- H6 Android shortcuts + Quick Settings tile guards ----
+
+#[test]
+fn android_manifest_registers_shortcuts_metadata_and_tile_service() {
+    let path = manifest_dir().join("gen/android/app/src/main/AndroidManifest.xml");
+    let raw = fs::read_to_string(&path).expect("read AndroidManifest.xml");
+    assert!(raw.contains("android:name=\"android.app.shortcuts\""), "shortcuts meta-data missing");
+    assert!(raw.contains("android:resource=\"@xml/shortcuts\""), "shortcuts resource missing");
+    assert!(raw.contains("android:name=\".OrbitTileService\""), "tile service missing");
+    assert!(
+        raw.contains("android:permission=\"android.permission.BIND_QUICK_SETTINGS_TILE\""),
+        "tile service permission missing"
+    );
+    assert!(
+        raw.contains("android.service.quicksettings.action.QS_TILE"),
+        "tile intent filter missing"
+    );
+}
+
+#[test]
+fn android_shortcuts_xml_declares_four_targets() {
+    let path = manifest_dir().join("gen/android/app/src/main/res/xml/shortcuts.xml");
+    let raw = fs::read_to_string(&path).expect("read shortcuts.xml");
+    assert!(raw.contains("de.st0pfen.openroutermobile.SHORTCUT"));
+    assert!(raw.contains("android:targetClass=\"de.st0pfen.openroutermobile.MainActivity\""));
+    for target in ["new_chat", "activity", "logs", "credits"] {
+        assert!(
+            raw.contains(&format!("android:name=\"target\" android:value=\"{target}\"")),
+            "shortcut target {target} missing"
+        );
+    }
+    assert_eq!(raw.matches("android:shortcutId=").count(), 4, "expected exactly 4 static shortcuts");
+}
+
+#[test]
+fn android_kotlin_sources_cover_shortcuts_and_tile() {
+    let base = manifest_dir().join("gen/android/app/src/main/java/de/st0pfen/openroutermobile");
+    let main = fs::read_to_string(base.join("MainActivity.kt")).expect("MainActivity.kt");
+    assert!(main.contains("onNewIntent"));
+    assert!(main.contains("OrbitShortcuts.capture"));
+    let store = fs::read_to_string(base.join("OrbitShortcuts.kt")).expect("OrbitShortcuts.kt");
+    for target in ["new_chat", "activity", "logs", "credits"] {
+        assert!(store.contains(&format!("\"{target}\"")), "Kotlin target {target} missing");
+    }
+    let tile = fs::read_to_string(base.join("OrbitTileService.kt")).expect("OrbitTileService.kt");
+    assert!(tile.contains("TileService"));
+    let plugin = fs::read_to_string(base.join("ShortcutPlugin.kt")).expect("ShortcutPlugin.kt");
+    assert!(plugin.contains("getPendingShortcut"));
+    assert!(plugin.contains("clearShortcut"));
+    assert!(plugin.contains("updateTileState"));
+}

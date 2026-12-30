@@ -6,7 +6,7 @@ import path from 'node:path';
 
 const require = createRequire(import.meta.url);
 const here = path.dirname(fileURLToPath(import.meta.url));
-const { A11yLib, ActivityLib, AudioLib, BackLib, BudgetLib, ChatLib, EndpointLib, FormatLib, FreeQuotaLib, ImageLib, LogLib, MDLib, MetaLib, ModelLib, OptionsLib, RateLib, RoutingLib, ShareLib, SseLib, StorageLib, StreamLib, UsageLib, UtilLib } = require(path.join(here, '..', 'web', 'lib.js'));
+const { A11yLib, ActivityLib, AudioLib, BackLib, BudgetLib, ChatLib, EndpointLib, FormatLib, FreeQuotaLib, ImageLib, LogLib, MDLib, MetaLib, ModelLib, NativeLib, OptionsLib, RateLib, RoutingLib, ShareLib, SseLib, StorageLib, StreamLib, UsageLib, UtilLib } = require(path.join(here, '..', 'web', 'lib.js'));
 
 // ---- MDLib.parse ----
 
@@ -2254,4 +2254,29 @@ test('share: rejects oversized image data url', () => {
   const huge = 'data:image/png;base64,' + 'A'.repeat(Math.ceil(ImageLib.MAX_BYTES / 3) * 4 + 2048);
   assert.equal(ShareLib.isImageDataUrl(huge), false);
   assert.equal(ShareLib.isImageDataUrl(PNG_DATA_URL), true);
+});
+
+// ---- H6 NativeLib: shortcuts + tile snapshot ----
+
+test('NativeLib.normalizeShortcutTarget: allowlists known targets only', () => {
+  for (const t of ['new_chat', 'activity', 'logs', 'credits']) {
+    assert.equal(NativeLib.normalizeShortcutTarget(t), t);
+  }
+  assert.equal(NativeLib.normalizeShortcutTarget(' activity '), 'activity');
+  assert.equal(NativeLib.normalizeShortcutTarget('delete_everything'), null);
+  assert.equal(NativeLib.normalizeShortcutTarget(''), null);
+  assert.equal(NativeLib.normalizeShortcutTarget(null), null);
+  assert.equal(NativeLib.normalizeShortcutTarget(undefined), null);
+  assert.equal(NativeLib.normalizeShortcutTarget({}), null);
+});
+
+test('NativeLib.tileSnapshot: rounds usage_daily and rejects invalid input', () => {
+  assert.deepEqual(NativeLib.tileSnapshot({ usage_daily: 1.239 }), { today: 1.24 });
+  assert.deepEqual(NativeLib.tileSnapshot({ usage_daily: '0.5' }), { today: 0.5 });
+  assert.deepEqual(NativeLib.tileSnapshot({ usage_daily: 0 }), { today: 0 });
+  assert.equal(NativeLib.tileSnapshot({ usage_daily: -1 }), null);
+  assert.equal(NativeLib.tileSnapshot({ usage_daily: 'abc' }), null);
+  assert.equal(NativeLib.tileSnapshot({ usage_daily: null }), null);
+  assert.equal(NativeLib.tileSnapshot({}), null);
+  assert.equal(NativeLib.tileSnapshot(null), null);
 });
