@@ -516,6 +516,50 @@ const ChatLib = {
   },
 };
 
+const StreamLib = {
+  // True when an assistant message already holds visible streamed output.
+  isPartialAnswer(msg) {
+    if (!msg || typeof msg !== 'object') return false;
+    const content = typeof msg.content === 'string' ? msg.content : '';
+    const reasoning = typeof msg.reasoning === 'string' ? msg.reasoning : '';
+    return content.trim().length > 0 || reasoning.trim().length > 0;
+  },
+
+  // Messages after a failed stream: keep a non-empty partial answer and append
+  // an error entry; otherwise drop the empty assistant message. Pure.
+  afterStreamError(messages, msg, errorText) {
+    const list = Array.isArray(messages) ? messages : [];
+    const text = String(errorText == null ? '' : errorText).trim() || 'request failed';
+    const out = [];
+    for (const m of list) {
+      if (m === msg) {
+        if (this.isPartialAnswer(msg)) {
+          out.push({ ...msg, streaming: false });
+        }
+      } else {
+        out.push(m);
+      }
+    }
+    out.push({ role: 'error', content: text });
+    return out;
+  },
+
+  // Draft to put back into the composer after an auth error. Saved text and
+  // images are restored only when the user has not typed/attached something new.
+  restoreDraft(current, saved) {
+    const cur = current || {};
+    const prev = saved || {};
+    const curText = typeof cur.text === 'string' ? cur.text : '';
+    const savedText = typeof prev.text === 'string' ? prev.text : '';
+    const curImages = Array.isArray(cur.images) ? cur.images : [];
+    const savedImages = Array.isArray(prev.images) ? prev.images : [];
+    return {
+      text: curText.trim() ? curText : savedText,
+      images: curImages.length ? curImages.slice() : savedImages.slice(),
+    };
+  },
+};
+
 const UtilLib = {
   // True when the scroll container is within `threshold` px of its bottom.
   nearBottom(scrollTop, clientHeight, scrollHeight, threshold) {
@@ -561,8 +605,9 @@ globalThis.SseLib = SseLib;
 globalThis.BackLib = BackLib;
 globalThis.MetaLib = MetaLib;
 globalThis.A11yLib = A11yLib;
+globalThis.StreamLib = StreamLib;
 globalThis.UtilLib = UtilLib;
 globalThis.ChatLib = ChatLib;
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, A11yLib, ChatLib, UtilLib };
+  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, A11yLib, ChatLib, StreamLib, UtilLib };
 }

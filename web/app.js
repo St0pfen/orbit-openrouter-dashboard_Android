@@ -1054,6 +1054,7 @@ async function send() {
   input.value = '';
   autoGrow();
   const images = pendingImages.slice();
+  const draft = { text, images };
   const content = ModelLib.userContent(text, images);
   pendingImages = [];
   pendingGen++;
@@ -1131,12 +1132,15 @@ async function send() {
       c.messages.pop();
       save();
       if (curId === convId) render();
-      input.value = text;
+      const restored = StreamLib.restoreDraft({ text: input.value, images: pendingImages }, draft);
+      input.value = restored.text;
+      pendingImages = restored.images;
+      autoGrow();
+      renderPending();
       showToken(send);
     } else {
       failed = true;
-      c.messages.pop();
-      c.messages.push({ role: 'error', content: (e && e.message) || String(e) || 'request failed' });
+      c.messages = StreamLib.afterStreamError(c.messages, msg, (e && e.message) || String(e) || 'request failed');
       save();
       if (curId === convId) render();
     }
