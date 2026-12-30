@@ -29,6 +29,8 @@ let curId = localStorage.getItem(CUR_KEY), model = localStorage.getItem(MODEL_KE
 let abort = null, streaming = false, afterToken = null, sheetMode = '';
 let keyStored = !!token, backGuard = false, ignorePop = false;
 let streamSeq = 0, activeStream = 0, cancelStream = null, activeLog = null;
+let endpointModel = null;
+const endpointCache = new Map();
 let keyFetchedAt = 0, keyRetryAt = 0, keyAttempt = 0, keyInFlight = null;
 const KEY_TTL_MS = 30000;
 let activityDays = 30, activityModel = '', lastActivityRows = null, activityFetchedAt = null;
@@ -434,6 +436,7 @@ function openSheet(title, mode) {
   sheetMode = mode;
   activeLog = null;
   renamingId = null;
+  if (mode !== 'endpoints') endpointModel = null;
   $('#sheetTitle').textContent = title;
   const search = $('#search');
   const searchable = mode === 'models' || mode === 'logs' || mode === 'chats';
@@ -571,7 +574,20 @@ function fillSheet() {
         star.setAttribute('aria-pressed', String(on));
         if (modelFilter === 'fav' && !on) b.remove();
       };
-      top.append(name, ctx, star);
+      const info = document.createElement('button');
+      info.type = 'button';
+      info.className = 'star info';
+      info.textContent = 'ⓘ';
+      info.setAttribute('aria-label', 'Provider endpoints for ' + (m.name || m.id));
+      info.onclick = (e) => {
+        e.stopPropagation();
+        endpointModel = m;
+        openSheet('Provider endpoints', 'endpoints');
+      };
+      const actions = document.createElement('div');
+      actions.className = 'row-actions';
+      actions.append(ctx, info, star);
+      top.append(name, actions);
       const badges = document.createElement('div');
       badges.className = 'badges';
       for (const md of m.input_modalities || []) {
@@ -590,6 +606,8 @@ function fillSheet() {
       body.append(b);
     }
     if (!list.length) body.append(div('sheet-note', 'No matching models.'));
+  } else if (sheetMode === 'endpoints') {
+    renderEndpoints(body);
   } else if (sheetMode === 'credits') {
     renderCredits(body);
   } else if (sheetMode === 'activity') {
@@ -933,6 +951,58 @@ async function renderBudgetCard(body) {
   ));
   body.append(card);
   if (limit > 0) applyBudgetAlert(spent, limit);
+}
+async function renderEndpoints(body) {
+  const m = endpointModel;
+  if (!m) return;
+  const back = document.createElement('button');
+  back.type = 'button';
+  back.className = 'row';
+  back.textContent = '← Models';
+  back.onclick = () => { endpointModel = null; openSheet('Models', 'models'); };
+  body.append(back);
+  const key = EndpointLib.modelKey(m.id);
+  body.append(div('sheet-note', (m.name || m.id) + ' — ' + m.id));
+  if (!endpointCache.has(key)) {
+    const loading = div('sheet-note', 'Loading provider endpoints…');
+    body.append(loading);
+    try {
+      const data = TAURI
+        ? await invoke('endpoints', { model: m.id })
+        : await fetchJson('/api/endpoints?model=' + encodeURIComponent(m.id));
+      endpointCache.set(key, data);
+    } catch (e) {
+      if (endpointModel !== m) return;
+      loading.remove();
+      body.append(errNote('Could not load endpoints. ' + String((e && e.message) || e)));
+      const retry = document.createElement('button');
+      retry.type = 'button';
+      retry.className = 'row retry-btn';
+      retry.textContent = 'Retry';
+      retry.onclick = () => { if (endpointModel === m) fillSheet(); };
+      body.append(retry);
+      return;
+    }
+    if (endpointModel !== m) return;
+    loading.remove();
+  }
+  const sum = EndpointLib.summarize(endpointCache.get(key));
+  if (!sum.count) {
+    body.append(div('sheet-note', 'No provider endpoints reported for this model.'));
+    return;
+  }
+  for (const ep of sum.endpoints) {
+    const card = div('row endpoint-card');
+    const top = div('row-top');
+    top.append(div('name', ep.name), div('ctx', 'uptime ' + ep.uptime30mLabel));
+    card.append(top);
+    card.append(div('row-sub', 'Uptime 5m ' + ep.uptime5mLabel + ' · 30m ' + ep.uptime30mLabel + ' · 1d ' + ep.uptime1dLabel));
+    card.append(div('row-sub', 'Latency ' + ep.latencyLabel + ' · ' + ep.throughputLabel));
+    card.append(div('row-sub', 'Quant ' + ep.quantizationLabel + ' · Context ' + ep.contextLabel + ' · Max out ' + ep.maxTokensLabel));
+    card.append(div('row-sub', ep.priceLabel));
+    if (ep.supportedParameters.length) card.append(div('row-sub', 'Params: ' + ep.supportedParameters.join(', ')));
+    body.append(card);
+  }
 }
 
 async function renderCredits(body) {
@@ -1685,6 +1755,7 @@ function backState() {
   return {
     sheetOpen: sheet.open,
     logDetail: !!activeLog,
+    endpointDetail: !!endpointModel,
     streaming,
     tokenOpen: !$('#tokenScreen').hidden,
     tokenDismissable: keyStored,
@@ -1719,6 +1790,7 @@ function stopStream() {
 }
 function applyBackAction(action) {
   if (action === 'log-list') { activeLog = null; fillSheet(); }
+  else if (action === 'endpoint-list') { endpointModel = null; openSheet('Models', 'models'); }
   else if (action === 'close-sheet') { activeLog = null; sheet.close(); }
   else if (action === 'hide-token') hideToken();
   else if (action === 'stop-stream') stopStream();

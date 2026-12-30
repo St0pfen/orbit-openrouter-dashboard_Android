@@ -216,9 +216,44 @@ async fn mock_generation(
     .into_response()
 }
 
+async fn mock_endpoints(
+    State(()): State<()>,
+    h: HeaderMap,
+    axum::extract::Path((author, slug)): axum::extract::Path<(String, String)>,
+) -> Response {
+    if !authorized(&h) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if author != "m" || slug != "one" {
+        return (StatusCode::NOT_FOUND, Json(json!({"error": {"message": "not found"}})))
+            .into_response();
+    }
+    Json(json!({"data": {
+        "id": "m/one",
+        "name": "Model One",
+        "endpoints": [{
+            "name": "Provider One",
+            "provider_name": "provider_one",
+            "context_length": 128000,
+            "quantization": "fp8",
+            "max_completion_tokens": 8192,
+            "uptime_last_5m": 99.1,
+            "uptime_last_30m": 98.7,
+            "uptime_last_1d": 99.9,
+            "latency_last_30m": {"p50": 1.2, "p95": 4.0},
+            "throughput_last_30m": {"p50": 45.0, "p95": 80.0},
+            "supported_parameters": ["temperature", "tools"],
+            "pricing": {"prompt": "0.000001", "completion": "0.000002", "request": "0", "image": "0"},
+            "stats": {"ignored": true}
+        }]
+    }}))
+    .into_response()
+}
+
 async fn spawn_mock() -> String {
     let router = Router::new()
         .route("/models", get(mock_models))
+        .route("/models/{author}/{slug}/endpoints", get(mock_endpoints))
         .route("/key", get(mock_key))
         .route("/credits", get(mock_credits))
         .route("/activity", get(mock_activity))
@@ -252,6 +287,7 @@ async fn api_requires_token() {
     let app = test_app().await;
     for (method, uri, body) in [
         ("GET", "/api/models", None),
+        ("GET", "/api/endpoints?model=m%2Fone", None),
         ("GET", "/api/key", None),
         (
             "POST",
@@ -298,6 +334,57 @@ async fn models_returns_trimmed_list() {
     );
     assert_eq!(models[1]["prompt"], json!(0.0));
     assert_eq!(models[1]["request"], json!(0.0));
+}
+
+#[tokio::test]
+async fn endpoints_returns_trimmed_provider_list_and_strips_variant() {
+    let app = test_app().await;
+    for model in ["m/one", "m/one:free"] {
+        let uri = format!("/api/endpoints?model={}", model.replace('/', "%2F").replace(':', "%3A"));
+        let req = Request::builder()
+            .uri(uri)
+            .header("x-access-token", TOKEN)
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{model}");
+        assert_eq!(
+            body_json(resp).await,
+            json!({
+                "id": "m/one",
+                "name": "Model One",
+                "endpoints": [{
+                    "name": "Provider One",
+                    "uptime_last_5m": 99.1,
+                    "uptime_last_30m": 98.7,
+                    "uptime_last_1d": 99.9,
+                    "latency_last_30m_p50": 1.2,
+                    "throughput_last_30m_p50": 45.0,
+                    "quantization": "fp8",
+                    "context_length": 128000,
+                    "max_completion_tokens": 8192,
+                    "supported_parameters": ["temperature", "tools"],
+                    "pricing": {"prompt": 0.000001, "completion": 0.000002, "request": 0.0}
+                }]
+            }),
+            "{model}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn endpoints_rejects_invalid_model_id() {
+    let app = test_app().await;
+    for model in ["", "m", "a%2Fb%2Fc", "bad%20id%2Fone"] {
+        let req = Request::builder()
+            .uri(format!("/api/endpoints?model={model}"))
+            .header("x-access-token", TOKEN)
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{model}");
+        assert_eq!(body_json(resp).await, json!({"error": "invalid model id"}));
+    }
 }
 
 #[tokio::test]

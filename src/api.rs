@@ -1,7 +1,7 @@
 use crate::http_error::format_http_error;
 use crate::openrouter::{
-    chat_request_body, trim_activity, trim_credits, trim_generation, trim_key, trim_models,
-    ChatOptions,
+    chat_request_body, endpoint_path, trim_activity, trim_credits, trim_endpoints,
+    trim_generation, trim_key, trim_models, ChatOptions,
 };
 use crate::AppState;
 use axum::body::Body;
@@ -32,6 +32,7 @@ const PREVIEW_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'sel
 pub fn router(state: AppState) -> Router {
     let api = Router::new()
         .route("/models", get(models))
+        .route("/endpoints", get(endpoints))
         .route("/key", get(key))
         .route("/credits", get(credits))
         .route("/activity", get(activity))
@@ -281,6 +282,26 @@ async fn generation(State(st): State<AppState>, Query(q): Query<GenerationQuery>
 async fn models(State(st): State<AppState>) -> Response {
     match upstream_json(&st, "/models", &st.api_key).await {
         Ok(v) => Json(Value::Array(trim_models(&v))).into_response(),
+        Err(r) => r,
+    }
+}
+
+#[derive(Deserialize)]
+struct EndpointsQuery {
+    model: String,
+}
+
+/// GET /api/endpoints?model=author/slug — provider endpoints for one model.
+async fn endpoints(State(st): State<AppState>, Query(q): Query<EndpointsQuery>) -> Response {
+    let Some(path) = endpoint_path(&q.model) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid model id"})),
+        )
+            .into_response();
+    };
+    match upstream_json(&st, &path, &st.api_key).await {
+        Ok(v) => Json(trim_endpoints(&v)).into_response(),
         Err(r) => r,
     }
 }

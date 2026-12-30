@@ -6,7 +6,7 @@ import path from 'node:path';
 
 const require = createRequire(import.meta.url);
 const here = path.dirname(fileURLToPath(import.meta.url));
-const { A11yLib, ActivityLib, BackLib, BudgetLib, ChatLib, FormatLib, FreeQuotaLib, ImageLib, LogLib, MDLib, MetaLib, ModelLib, OptionsLib, RateLib, SseLib, StorageLib, StreamLib, UsageLib, UtilLib } = require(path.join(here, '..', 'web', 'lib.js'));
+const { A11yLib, ActivityLib, BackLib, BudgetLib, ChatLib, EndpointLib, FormatLib, FreeQuotaLib, ImageLib, LogLib, MDLib, MetaLib, ModelLib, OptionsLib, RateLib, SseLib, StorageLib, StreamLib, UsageLib, UtilLib } = require(path.join(here, '..', 'web', 'lib.js'));
 
 // ---- MDLib.parse ----
 
@@ -1525,6 +1525,101 @@ test('image planSelection: reserved slots count against the quota and tolerate b
 });
 
 // ---- FormatLib ----
+
+// ---- EndpointLib ----
+
+test('EndpointLib.modelKey: strips a :variant suffix', () => {
+  assert.equal(EndpointLib.modelKey('author/slug:free'), 'author/slug');
+  assert.equal(EndpointLib.modelKey('author/slug'), 'author/slug');
+  assert.equal(EndpointLib.modelKey('  author/slug:online '), 'author/slug');
+  assert.equal(EndpointLib.modelKey(null), '');
+});
+
+test('EndpointLib formatters: uptime, latency and throughput', () => {
+  assert.equal(EndpointLib.fmtUptime(0.987), '98.7%');
+  assert.equal(EndpointLib.fmtUptime(1), '100%');
+  assert.equal(EndpointLib.fmtUptime(99.1), '99.1%');
+  assert.equal(EndpointLib.fmtUptime(0), '0%');
+  assert.equal(EndpointLib.fmtUptime(null), '—');
+  assert.equal(EndpointLib.fmtUptime('abc'), '—');
+  assert.equal(EndpointLib.fmtUptime(-1), '—');
+
+  assert.equal(EndpointLib.fmtLatency(1.2), '1.2s');
+  assert.equal(EndpointLib.fmtLatency(1), '1s');
+  assert.equal(EndpointLib.fmtLatency(0.45), '450ms');
+  assert.equal(EndpointLib.fmtLatency(0.0004), '1ms');
+  assert.equal(EndpointLib.fmtLatency(null), '—');
+  assert.equal(EndpointLib.fmtLatency('x'), '—');
+
+  assert.equal(EndpointLib.fmtThroughput(45), '45 tok/s');
+  assert.equal(EndpointLib.fmtThroughput(12.6), '13 tok/s');
+  assert.equal(EndpointLib.fmtThroughput(7.5), '7.5 tok/s');
+  assert.equal(EndpointLib.fmtThroughput(null), '—');
+});
+
+test('EndpointLib.summarize: formats endpoints, sorts by uptime then latency', () => {
+  const data = {
+    id: 'm/one',
+    name: 'Model One',
+    endpoints: [
+      {
+        name: 'Slow Provider',
+        uptime_last_5m: 90.5, uptime_last_30m: 95.0, uptime_last_1d: 97.0,
+        latency_last_30m: { p50: 2.5 }, throughput_last_30m: { p50: 20 },
+        quantization: 'int4', context_length: 32000, max_completion_tokens: 4096,
+        pricing: { prompt: 0.000001, completion: 0.000002, request: 0 },
+        supported_parameters: ['temperature'],
+      },
+      {
+        name: 'Best Provider',
+        uptime_last_5m: 0.995, uptime_last_30m: 0.99, uptime_last_1d: 0.999,
+        latency_last_30m: { p50: 0.45 }, throughput_last_30m: { p50: 80 },
+        quantization: 'fp8', context_length: 128000, max_completion_tokens: 8192,
+        pricing: { prompt: 0.000002, completion: 0.000004, request: 0 },
+        supported_parameters: ['temperature', 'tools'],
+      },
+    ],
+  };
+  const sum = EndpointLib.summarize(data);
+  assert.equal(sum.id, 'm/one');
+  assert.equal(sum.name, 'Model One');
+  assert.equal(sum.count, 2);
+  assert.deepEqual(sum.endpoints.map((e) => e.name), ['Best Provider', 'Slow Provider']);
+  const best = sum.endpoints[0];
+  assert.equal(best.uptime30mLabel, '99%');
+  assert.equal(best.uptime5mLabel, '99.5%');
+  assert.equal(best.uptime1dLabel, '99.9%');
+  assert.equal(best.latencyLabel, '450ms');
+  assert.equal(best.throughputLabel, '80 tok/s');
+  assert.equal(best.quantizationLabel, 'fp8');
+  assert.equal(best.contextLabel, '128k');
+  assert.equal(best.maxTokensLabel, '8.2k');
+  assert.equal(best.priceLabel, '$2.00 in / $4.00 out per 1M');
+  assert.deepEqual(best.supportedParameters, ['temperature', 'tools']);
+});
+
+test('EndpointLib.summarize: ties break by latency, missing fields use dashes, bad input is safe', () => {
+  const sum = EndpointLib.summarize({
+    endpoints: [
+      { name: 'B', uptime_last_30m: 99, latency_last_30m: { p50: 1.5 } },
+      { name: 'A', uptime_last_30m: 99, latency_last_30m: { p50: 0.8 } },
+      { name: 'C', uptime_last_30m: 99 },
+    ],
+  });
+  assert.deepEqual(sum.endpoints.map((e) => e.name), ['A', 'B', 'C']);
+  const c = sum.endpoints[2];
+  assert.equal(c.latencyLabel, '—');
+  assert.equal(c.throughputLabel, '—');
+  assert.equal(c.quantizationLabel, '—');
+  assert.equal(c.contextLabel, '—');
+  assert.equal(c.maxTokensLabel, '—');
+  assert.equal(c.uptime5mLabel, '—');
+  assert.deepEqual(c.supportedParameters, []);
+
+  const empty = EndpointLib.summarize(null);
+  assert.deepEqual(empty, { id: '', name: '', count: 0, endpoints: [] });
+  assert.deepEqual(EndpointLib.summarize({ data: 'bad' }).endpoints, []);
+});
 
 test('FormatLib.money: formats finite values and returns dash for non-finite/missing', () => {
   assert.equal(FormatLib.money(0, 2), '$0.00');
