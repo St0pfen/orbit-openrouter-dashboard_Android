@@ -6,7 +6,7 @@ import path from 'node:path';
 
 const require = createRequire(import.meta.url);
 const here = path.dirname(fileURLToPath(import.meta.url));
-const { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, A11yLib, UtilLib } = require(path.join(here, '..', 'web', 'lib.js'));
+const { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, A11yLib, ChatLib, UtilLib } = require(path.join(here, '..', 'web', 'lib.js'));
 
 // ---- MDLib.parse ----
 
@@ -722,4 +722,15 @@ test('a11y: live messages are short status strings', () => {
   assert.equal(A11yLib.liveMessage('stopped'), 'Response stopped');
   assert.equal(A11yLib.liveMessage('error'), 'Request failed');
   assert.equal(A11yLib.liveMessage('unknown'), '');
+});
+
+// ---- ChatLib.canMutate ----
+
+test('canMutate: allowed when idle', () => {
+  assert.equal(ChatLib.canMutate(false), true);
+  assert.equal(ChatLib.canMutate(undefined), true);
+});
+
+test('canMutate: blocked while a reply is streaming', () => {
+  assert.equal(ChatLib.canMutate(true), false);
 });

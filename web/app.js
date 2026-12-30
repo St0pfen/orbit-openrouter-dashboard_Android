@@ -4,7 +4,7 @@ let token = localStorage.getItem(TOKEN_KEY) || '', models = [];
 let convs = StorageLib.safeParseArray(localStorage.getItem(CONV_KEY));
 let logs = StorageLib.safeParseArray(localStorage.getItem(LOG_KEY));
 let favs = StorageLib.safeParseArray(localStorage.getItem(FAVS_KEY));
-let pendingImages = [];
+let pendingImages = [], pendingGen = 0;
 let modelFilter = 'all', modelSort = 'name';
 let curId = localStorage.getItem(CUR_KEY), model = localStorage.getItem(MODEL_KEY) || '';
 let abort = null, streaming = false, afterToken = null, sheetMode = '';
@@ -427,7 +427,10 @@ function fillSheet() {
         badges.append(s);
       }
       b.append(top, div('row-sub', m.id), div('row-sub', priceLabel(m)), badges);
-      const choose = () => { model = m.id; save(); setModelLabel(); sheet.close(); };
+      const choose = () => {
+        if (!chatMutable()) return;
+        model = m.id; save(); setModelLabel(); sheet.close();
+      };
       b.onclick = choose;
       activateOnKey(b, choose);
       body.append(b);
@@ -465,7 +468,10 @@ function fillSheet() {
       const first = c.messages.find((m) => m.role === 'user');
       const title = ModelLib.contentText(first ? first.content : '').slice(0, 60) || 'Empty chat';
       b.append(div('name', title), div('row-sub', c.messages.length + ' messages'));
-      b.onclick = () => { curId = c.id; save(); render(); sheet.close(); };
+      b.onclick = () => {
+        if (!chatMutable()) return;
+        curId = c.id; save(); render(); sheet.close();
+      };
       body.append(b);
     }
   }
@@ -848,10 +854,12 @@ async function renderLogDetail(body, e) {
 }
 
 function newChat() {
+  if (!chatMutable()) return;
   const c = { id: Date.now().toString(36), messages: [] };
   convs.unshift(c);
   curId = c.id;
   pendingImages = [];
+  pendingGen++;
   renderPending();
   save();
   render();
@@ -992,10 +1000,17 @@ $('#attachBtn').onclick = () => $('#fileInput').click();
 $('#fileInput').addEventListener('change', async (e) => {
   const files = Array.from(e.target.files || []);
   e.target.value = '';
+  const gen0 = pendingGen;
   for (const f of files) {
     if (pendingImages.length >= 4) break;
-    try { pendingImages.push(await downscaleImage(f)); } catch {}
+    const gen = pendingGen;
+    try {
+      const url = await downscaleImage(f);
+      if (gen !== pendingGen) return;
+      if (pendingImages.length < 4) pendingImages.push(url);
+    } catch {}
   }
+  if (pendingGen !== gen0) return;
   renderPending();
 });
 
@@ -1022,22 +1037,33 @@ function setStreaming(on) {
   sendBtn.classList.toggle('stop', on);
   syncBackGuard();
 }
+function chatMutable() {
+  if (!ChatLib.canMutate(streaming)) {
+    notice('Stop the current reply first.');
+    return false;
+  }
+  return true;
+}
 async function send() {
   if (streaming) return;
   const text = input.value.trim();
   if (!text && !pendingImages.length) return;
   if (!model) { openSheet('Models', 'models'); return; }
+  const reqModel = model;
+  const convId = curId;
   input.value = '';
   autoGrow();
-  const content = ModelLib.userContent(text, pendingImages.slice());
+  const images = pendingImages.slice();
+  const content = ModelLib.userContent(text, images);
   pendingImages = [];
+  pendingGen++;
   renderPending();
   const c = cur();
   c.messages.push({ role: 'user', content });
   const payload = c.messages
     .filter((m) => m.role !== 'error')
     .map((m) => ({ role: m.role, content: m.content }));
-  const msg = { role: 'assistant', content: '', reasoning: '', model, streaming: true };
+  const msg = { role: 'assistant', content: '', reasoning: '', model: reqModel, streaming: true };
   c.messages.push(msg);
   const node = bubbleEl(msg);
   chatEl.append(node);
@@ -1061,13 +1087,13 @@ async function send() {
         } else if (ev.type === 'finish') applyFinish(msg, node, ev.usage);
         else if (ev.type === 'error') streamErr = streamErr || new Error(ev.message || 'stream error');
       };
-      await invoke('chat', { model, messages: payload, streamId: activeStream, onEvent: ch });
+      await invoke('chat', { model: reqModel, messages: payload, streamId: activeStream, onEvent: ch });
       if (streamErr) throw streamErr;
     } else {
       const res = await fetch('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...hdr() },
-        body: JSON.stringify({ model, messages: payload }),
+        body: JSON.stringify({ model: reqModel, messages: payload }),
         signal: abort.signal,
       });
       if (res.status === 401) { const err = new Error('unauthorized'); err.unauthorized = true; throw err; }
@@ -1104,7 +1130,7 @@ async function send() {
       c.messages.pop();
       c.messages.pop();
       save();
-      render();
+      if (curId === convId) render();
       input.value = text;
       showToken(send);
     } else {
@@ -1112,7 +1138,7 @@ async function send() {
       c.messages.pop();
       c.messages.push({ role: 'error', content: (e && e.message) || String(e) || 'request failed' });
       save();
-      render();
+      if (curId === convId) render();
     }
   } finally {
     abort = null;
@@ -1127,13 +1153,13 @@ async function send() {
       save();
       // Repaint the finished bubble in place so the scroll position is kept.
       if (node.isConnected) paint(node, msg);
-      else render();
+      else if (curId === convId) render();
       refreshKey();
       if (!streamCancelled && hasContent) {
         addLog({
           id: streamGenId,
           ts: Date.now(),
-          model,
+          model: reqModel,
           prompt: ModelLib.contentText(content),
           reply: msg.content,
           reasoning: msg.reasoning,
