@@ -675,6 +675,52 @@ const RateLib = {
   },
 };
 
+const ImageLib = {
+  MAX_IMAGES: 4,
+  MAX_BYTES: 15 * 1024 * 1024,
+
+  // Validate one selected file before any decoding work. Returns {ok} or
+  // {ok: false, message} with a user-visible reason.
+  validateFile(file, opts) {
+    const maxBytes = opts && Number(opts.maxBytes) > 0 ? Number(opts.maxBytes) : ImageLib.MAX_BYTES;
+    if (!file) return { ok: false, message: 'Could not read the selected file.' };
+    const name = String(file.name || 'image');
+    const size = Number(file.size);
+    if (Number.isFinite(size) && size > maxBytes) {
+      return { ok: false, message: name + ' is too large (max ' + Math.round(maxBytes / (1024 * 1024)) + ' MB).' };
+    }
+    if (file.type && !/^image\//i.test(String(file.type))) {
+      return { ok: false, message: name + ' is not an image.' };
+    }
+    return { ok: true };
+  },
+
+  // Plan a selection against the remaining image quota. `used` counts both
+  // attached images and in-flight reservations so concurrent selections can
+  // never exceed maxImages. Rejected files carry a per-file message; files
+  // dropped because the quota is full are counted in `skipped`.
+  planSelection(files, used, opts) {
+    const maxImages = opts && Number(opts.maxImages) > 0 ? Math.floor(Number(opts.maxImages)) : ImageLib.MAX_IMAGES;
+    const maxBytes = opts && Number(opts.maxBytes) > 0 ? Number(opts.maxBytes) : ImageLib.MAX_BYTES;
+    const list = Array.from(files || []);
+    const accepted = [];
+    const rejected = [];
+    let skipped = 0;
+    let free = Math.max(0, maxImages - Math.max(0, Number(used) || 0));
+    for (const f of list) {
+      const v = ImageLib.validateFile(f, { maxBytes });
+      if (!v.ok) {
+        rejected.push({ name: String((f && f.name) || 'image'), message: v.message });
+        continue;
+      }
+      if (free <= 0) { skipped++; continue; }
+      free--;
+      accepted.push(f);
+    }
+    return { accepted, rejected, skipped };
+  },
+};
+
 const UtilLib = {
   // True when the scroll container is within `threshold` px of its bottom.
   nearBottom(scrollTop, clientHeight, scrollHeight, threshold) {
@@ -724,6 +770,7 @@ globalThis.StreamLib = StreamLib;
 globalThis.RateLib = RateLib;
 globalThis.UtilLib = UtilLib;
 globalThis.ChatLib = ChatLib;
+globalThis.ImageLib = ImageLib;
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, A11yLib, ChatLib, StreamLib, RateLib, UtilLib };
+  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, A11yLib, ChatLib, StreamLib, RateLib, UtilLib, ImageLib };
 }

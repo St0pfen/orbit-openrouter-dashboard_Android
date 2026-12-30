@@ -6,7 +6,7 @@ import path from 'node:path';
 
 const require = createRequire(import.meta.url);
 const here = path.dirname(fileURLToPath(import.meta.url));
-const { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, A11yLib, ChatLib, StreamLib, RateLib, UtilLib } = require(path.join(here, '..', 'web', 'lib.js'));
+const { A11yLib, ActivityLib, BackLib, ChatLib, ImageLib, LogLib, MDLib, MetaLib, ModelLib, RateLib, SseLib, StorageLib, StreamLib, UtilLib } = require(path.join(here, '..', 'web', 'lib.js'));
 
 // ---- MDLib.parse ----
 
@@ -1027,4 +1027,82 @@ test('classifyError: rate limit text from Tauri errors is recognized', () => {
   assert.equal(e.kind, 'rate_limit');
   assert.equal(e.status, 429);
   assert.equal(e.retryAfterMs, 6000);
+});
+
+// ---- ImageLib ----
+
+const imgFile = (name, size, type) => ({ name, size, type: type === undefined ? 'image/png' : type });
+const MB = 1024 * 1024;
+
+test('image constants: four images and 15 MB limit', () => {
+  assert.equal(ImageLib.MAX_IMAGES, 4);
+  assert.equal(ImageLib.MAX_BYTES, 15 * MB);
+});
+
+test('image validateFile: accepts a normal image', () => {
+  assert.deepEqual(ImageLib.validateFile(imgFile('a.png', 1024)), { ok: true });
+});
+
+test('image validateFile: rejects files above the size limit', () => {
+  const res = ImageLib.validateFile(imgFile('huge.png', 15 * MB + 1));
+  assert.equal(res.ok, false);
+  assert.match(res.message, /huge\.png/);
+  assert.match(res.message, /15 MB/);
+  assert.equal(ImageLib.validateFile(imgFile('edge.png', 15 * MB)).ok, true);
+  const custom = ImageLib.validateFile(imgFile('x.png', 2048), { maxBytes: 1024 });
+  assert.equal(custom.ok, false);
+});
+
+test('image validateFile: rejects non-image types and missing files', () => {
+  const res = ImageLib.validateFile(imgFile('notes.txt', 10, 'text/plain'));
+  assert.equal(res.ok, false);
+  assert.match(res.message, /notes\.txt/);
+  assert.equal(ImageLib.validateFile(imgFile('noext', 10, '')).ok, true);
+  assert.equal(ImageLib.validateFile(null).ok, false);
+});
+
+test('image planSelection: accepts all files when slots are free', () => {
+  const files = [imgFile('a.png', 10), imgFile('b.png', 20)];
+  const plan = ImageLib.planSelection(files, 0);
+  assert.deepEqual(plan.accepted, files);
+  assert.deepEqual(plan.rejected, []);
+  assert.equal(plan.skipped, 0);
+});
+
+test('image planSelection: caps accepted files at the free slots and counts skipped', () => {
+  const files = ['a', 'b', 'c', 'd'].map((n) => imgFile(n + '.png', 10));
+  const plan = ImageLib.planSelection(files, 2);
+  assert.deepEqual(plan.accepted.map((f) => f.name), ['a.png', 'b.png']);
+  assert.equal(plan.skipped, 2);
+  assert.deepEqual(plan.rejected, []);
+});
+
+test('image planSelection: full quota skips every file', () => {
+  const files = [imgFile('a.png', 10)];
+  const plan = ImageLib.planSelection(files, 4);
+  assert.deepEqual(plan.accepted, []);
+  assert.equal(plan.skipped, 1);
+});
+
+test('image planSelection: oversized and non-image files are rejected per file while others pass', () => {
+  const files = [
+    imgFile('big.png', 16 * MB),
+    imgFile('ok.png', 10),
+    imgFile('doc.pdf', 10, 'application/pdf'),
+  ];
+  const plan = ImageLib.planSelection(files, 0);
+  assert.deepEqual(plan.accepted.map((f) => f.name), ['ok.png']);
+  assert.deepEqual(plan.rejected.map((r) => r.name), ['big.png', 'doc.pdf']);
+  assert.match(plan.rejected[0].message, /big\.png/);
+  assert.match(plan.rejected[1].message, /doc\.pdf/);
+  assert.equal(plan.skipped, 0);
+});
+
+test('image planSelection: reserved slots count against the quota and tolerate bad input', () => {
+  const files = ['a', 'b', 'c'].map((n) => imgFile(n + '.png', 10));
+  const plan = ImageLib.planSelection(files, 3, { maxImages: 4 });
+  assert.deepEqual(plan.accepted.map((f) => f.name), ['a.png']);
+  assert.equal(plan.skipped, 2);
+  const empty = ImageLib.planSelection(null, 0);
+  assert.deepEqual(empty, { accepted: [], rejected: [], skipped: 0 });
 });
