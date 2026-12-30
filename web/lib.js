@@ -293,6 +293,76 @@ const ActivityLib = {
   },
 };
 
+const MetaLib = {
+  // Pure startup metadata state: models and key_info load independently.
+  initialMeta(online) {
+    return {
+      online: online !== false,
+      models: [],
+      modelsStatus: 'idle',
+      modelsError: null,
+      keyStatus: 'idle',
+      key: null,
+      keyError: null,
+    };
+  },
+
+  isAuthError(err) {
+    if (!err) return false;
+    if (err.unauthorized === true || err.status === 401) return true;
+    return /no API key|unauthorized|401|user not found|invalid.*key/i.test(String((err && err.message) || err));
+  },
+
+  classifyError(err, online) {
+    const raw = err && err.message != null ? err.message : err;
+    const message = String(raw == null || raw === '' ? 'Unknown error' : raw);
+    if (MetaLib.isAuthError(err)) return { kind: 'auth', message, retryable: false };
+    if (online === false || (err && err.offline === true)) {
+      return { kind: 'offline', message, retryable: true };
+    }
+    const network = /failed to fetch|fetch failed|networkerror|network error|load failed|net::err|err_internet_disconnected|err_network|econnrefused|econnreset|enotfound|timed out|timeout/i.test(message);
+    if (network || (err && err.name === 'TypeError' && err.status == null)) {
+      return { kind: 'offline', message, retryable: true };
+    }
+    if (err && err.status != null) {
+      return { kind: 'http', status: Number(err.status), message, retryable: true };
+    }
+    return { kind: 'error', message, retryable: true };
+  },
+
+  reduceMeta(state, action) {
+    const s = state || MetaLib.initialMeta();
+    const a = action || {};
+    switch (a.type) {
+      case 'models-start':
+        return { ...s, modelsStatus: 'loading', modelsError: null };
+      case 'models-ok':
+        return { ...s, models: Array.isArray(a.models) ? a.models : [], modelsStatus: 'ready', modelsError: null };
+      case 'models-error':
+        return {
+          ...s,
+          modelsStatus: 'error',
+          modelsError: a.error || { kind: 'error', message: 'Failed to load models', retryable: true },
+        };
+      case 'key-start':
+        return { ...s, keyStatus: 'loading', keyError: null };
+      case 'key-ok':
+        return { ...s, key: a.key || null, keyStatus: 'ready', keyError: null };
+      case 'key-error':
+        return {
+          ...s,
+          key: null,
+          keyStatus: 'error',
+          keyError: a.error || { kind: 'error', message: 'Failed to load key info', retryable: true },
+        };
+      case 'online':
+        return { ...s, online: a.online !== false };
+      default:
+        return s;
+    }
+  },
+};
+
 const LogLib = {
   filter(logs, q) {
     const list = Array.isArray(logs) ? logs : [];
@@ -321,6 +391,7 @@ globalThis.MDLib = MDLib;
 globalThis.ModelLib = ModelLib;
 globalThis.ActivityLib = ActivityLib;
 globalThis.LogLib = LogLib;
+globalThis.MetaLib = MetaLib;
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { MDLib, ModelLib, ActivityLib, LogLib };
+  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, MetaLib };
 }

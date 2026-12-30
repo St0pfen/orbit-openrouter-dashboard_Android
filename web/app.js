@@ -12,6 +12,7 @@ let curId = localStorage.getItem(CUR_KEY), model = localStorage.getItem(MODEL_KE
 let abort = null, streaming = false, afterToken = null, sheetMode = '';
 let streamSeq = 0, activeStream = 0, cancelStream = null, activeLog = null;
 let activityDays = 30, activityModel = '', lastActivityRows = null, activityFetchedAt = null;
+let meta = MetaLib.initialMeta(typeof navigator === 'undefined' ? true : navigator.onLine !== false);
 const TAURI = !!(window.__TAURI__ && window.__TAURI__.core);
 const invoke = TAURI ? window.__TAURI__.core.invoke : null;
 const chatEl = $('#chat'), input = $('#input'), sendBtn = $('#send'), sheet = $('#sheet');
@@ -81,48 +82,102 @@ function render() {
 
 // ---- header ----
 function setModelLabel() {
+  const btn = $('#modelBtn');
+  if (!btn) return;
+  if (meta.modelsStatus === 'error' && meta.modelsError) {
+    const offline = meta.modelsError.kind === 'offline';
+    btn.textContent = (offline ? 'Offline' : 'Models failed') + ' — retry ▾';
+    btn.title = meta.modelsError.message || '';
+    return;
+  }
+  if (meta.modelsStatus === 'loading' && !models.length) {
+    btn.textContent = 'Loading models…';
+    btn.title = '';
+    return;
+  }
   const m = models.find((x) => x.id === model);
-  $('#modelBtn').textContent = (m ? m.name : model || 'Choose model') + ' ▾';
+  btn.textContent = (m ? m.name : model || 'Choose model') + ' ▾';
+  btn.title = '';
 }
 function renderCredit(k) {
   const chip = $('#credit');
   chip.textContent = '$' + Number(k.usage_daily || 0).toFixed(2) + ' today';
   const lim = k.limit != null && k.limit_remaining != null;
   chip.title = lim ? `$${Number(k.limit_remaining).toFixed(2)} left of $${Number(k.limit).toFixed(2)}` : 'no spend limit';
+  chip.onclick = null;
   chip.hidden = false;
 }
+function setCreditChip() {
+  const chip = $('#credit');
+  if (meta.keyStatus === 'ready' && meta.key) { renderCredit(meta.key); return; }
+  if (meta.keyStatus === 'error' && meta.keyError) {
+    const err = meta.keyError;
+    chip.textContent = err.kind === 'offline' ? '— offline' : '—';
+    chip.title = (err.message || 'Key info unavailable') + ' — tap to retry';
+    chip.onclick = () => { refreshKey(); };
+    chip.hidden = false;
+    return;
+  }
+  chip.hidden = true;
+}
+function syncHeader() {
+  setModelLabel();
+  setCreditChip();
+}
+function syncModelsUi() {
+  syncHeader();
+  if (sheet.open && sheetMode === 'models') fillSheet();
+}
 function isAuthError(e) {
-  return /no API key|unauthorized|401|user not found|invalid.*key/i.test(String((e && e.message) || e));
+  return MetaLib.isAuthError(e);
 }
 async function refreshKey() {
-  if (TAURI) {
-    try { renderCredit(await invoke('key_info')); } catch {}
+  let k;
+  try {
+    if (TAURI) k = await invoke('key_info');
+    else k = await fetchJson('/api/key');
+  } catch (e) {
+    const err = MetaLib.classifyError(e, meta.online);
+    meta = MetaLib.reduceMeta(meta, { type: 'key-error', error: err });
+    syncHeader();
+    if (err.kind === 'auth') showToken(loadMeta);
     return;
   }
-  const r = await fetch('/api/key', { headers: hdr() });
-  if (r.ok) renderCredit(await r.json());
+  meta = MetaLib.reduceMeta(meta, { type: 'key-ok', key: k });
+  syncHeader();
 }
 async function loadMeta() {
-  if (TAURI) {
-    if (!(await invoke('has_key').catch(() => false))) return showToken(loadMeta);
-    try {
-      const [ms, k] = await Promise.all([invoke('models'), invoke('key_info')]);
-      models = ms || [];
-      if (!model || !models.some((m) => m.id === model)) { model = models[0] ? models[0].id : ''; save(); }
-      setModelLabel();
-      renderCredit(k);
-    } catch (e) {
-      if (isAuthError(e)) showToken(loadMeta);
-    }
+  meta = MetaLib.reduceMeta(meta, { type: 'models-start' });
+  meta = MetaLib.reduceMeta(meta, { type: 'key-start' });
+  syncModelsUi();
+  if (TAURI && !(await invoke('has_key').catch(() => false))) {
+    meta = MetaLib.initialMeta(meta.online);
+    syncModelsUi();
+    showToken(loadMeta);
     return;
   }
-  const [mr, kr] = await Promise.all([fetch('/api/models', { headers: hdr() }), fetch('/api/key', { headers: hdr() })]);
-  if (mr.status === 401 || kr.status === 401) return showToken(loadMeta);
-  if (!mr.ok) return;
-  models = await mr.json();
-  if (!model || !models.some((m) => m.id === model)) { model = models[0] ? models[0].id : ''; save(); }
-  setModelLabel();
-  if (kr.ok) renderCredit(await kr.json());
+  const [mr, kr] = TAURI
+    ? await Promise.allSettled([invoke('models'), invoke('key_info')])
+    : await Promise.allSettled([fetchJson('/api/models'), fetchJson('/api/key')]);
+  let auth = false;
+  if (mr.status === 'fulfilled') {
+    models = Array.isArray(mr.value) ? mr.value : [];
+    if (!model || !models.some((m) => m.id === model)) { model = models[0] ? models[0].id : ''; save(); }
+    meta = MetaLib.reduceMeta(meta, { type: 'models-ok', models });
+  } else {
+    const err = MetaLib.classifyError(mr.reason, meta.online);
+    meta = MetaLib.reduceMeta(meta, { type: 'models-error', error: err });
+    if (err.kind === 'auth') auth = true;
+  }
+  if (kr.status === 'fulfilled') {
+    meta = MetaLib.reduceMeta(meta, { type: 'key-ok', key: kr.value });
+  } else {
+    const err = MetaLib.classifyError(kr.reason, meta.online);
+    meta = MetaLib.reduceMeta(meta, { type: 'key-error', error: err });
+    if (err.kind === 'auth') auth = true;
+  }
+  syncModelsUi();
+  if (auth) showToken(loadMeta);
 }
 
 // ---- token screen ----
@@ -191,6 +246,30 @@ function fillSheet() {
   const body = $('#sheetBody');
   body.innerHTML = '';
   if (sheetMode === 'models') {
+    if ((meta.modelsStatus === 'loading' || meta.modelsStatus === 'idle') && !models.length) {
+      body.append(div('sheet-note', 'Loading models…'));
+      return;
+    }
+    if (meta.modelsStatus === 'error' && meta.modelsError) {
+      const err = meta.modelsError;
+      const prefix = err.kind === 'offline' ? 'You appear to be offline. ' : '';
+      body.append(div('sheet-note err', (prefix + 'Could not load models. ' + (err.message || '')).trim()));
+      const retry = document.createElement('button');
+      retry.className = 'row retry-btn';
+      retry.textContent = 'Retry';
+      retry.onclick = () => { loadMeta(); fillSheet(); };
+      body.append(retry);
+      if (!models.length) return;
+    }
+    if (meta.modelsStatus === 'ready' && !models.length) {
+      body.append(div('sheet-note', 'No models available.'));
+      const retry = document.createElement('button');
+      retry.className = 'row retry-btn';
+      retry.textContent = 'Retry';
+      retry.onclick = () => { loadMeta(); fillSheet(); };
+      body.append(retry);
+      return;
+    }
     const toolbar = div('model-filters');
     for (const [label, id] of [['All', 'all'], ['★ Favs', 'fav'], ['Free', 'free'], ['Vision', 'vision']]) {
       const chip = document.createElement('button');
@@ -236,6 +315,7 @@ function fillSheet() {
       b.onclick = () => { model = m.id; save(); setModelLabel(); sheet.close(); };
       body.append(b);
     }
+    if (!list.length) body.append(div('sheet-note', 'No matching models.'));
   } else if (sheetMode === 'credits') {
     renderCredits(body);
   } else if (sheetMode === 'activity') {
@@ -649,7 +729,10 @@ function newChat() {
 $('#sheetClose').onclick = () => sheet.close();
 sheet.addEventListener('click', (e) => { if (e.target === sheet) sheet.close(); });
 $('#search').addEventListener('input', fillSheet);
-$('#modelBtn').onclick = () => openSheet('Models', 'models');
+$('#modelBtn').onclick = () => {
+  if (meta.modelsStatus === 'error') loadMeta();
+  openSheet('Models', 'models');
+};
 $('#chatsBtn').onclick = () => openSheet('Chats', 'chats');
 
 // ---- image attachments ----
@@ -872,8 +955,19 @@ input.addEventListener('keydown', (e) => {
 });
 
 // ---- init ----
+window.addEventListener('offline', () => {
+  meta = MetaLib.reduceMeta(meta, { type: 'online', online: false });
+  syncModelsUi();
+});
+window.addEventListener('online', () => {
+  const wasOffline = (meta.modelsError && meta.modelsError.kind === 'offline')
+    || (meta.keyError && meta.keyError.kind === 'offline');
+  meta = MetaLib.reduceMeta(meta, { type: 'online', online: true });
+  syncModelsUi();
+  if (wasOffline && (meta.modelsStatus === 'error' || meta.keyStatus === 'error')) loadMeta();
+});
 render();
-setModelLabel();
+syncHeader();
 applyMode();
 if (TAURI) {
   invoke('has_key').then((has) => { if (has) loadMeta(); else showToken(loadMeta); }, () => showToken(loadMeta));
