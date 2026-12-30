@@ -32,6 +32,15 @@ pub fn validate_key(key: &str) -> Result<(), String> {
     if key.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err("key must not contain whitespace or control characters".to_string());
     }
+    if !(20..=512).contains(&key.len()) {
+        return Err(format!(
+            "key must be 20 to 512 characters long (got {})",
+            key.len()
+        ));
+    }
+    if !key.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return Err("key must contain only printable ASCII characters".to_string());
+    }
     Ok(())
 }
 
@@ -122,13 +131,24 @@ mod tests {
 
     #[test]
     fn validate_key_accepts_plain_key_and_rejects_whitespace() {
-        assert!(validate_key("sk-or-v1-abc123").is_ok());
-        assert!(validate_key("my-management-key_1").is_ok());
+        assert!(validate_key("sk-or-v1-0123456789abcdef0123456789").is_ok());
+        assert!(validate_key("my-management-key_12").is_ok());
+        assert!(validate_key("non-prefixed_key-with+allowed/chars=").is_ok());
         assert!(validate_key("").is_err());
-        assert!(validate_key("sk-abc def").is_err());
-        assert!(validate_key("sk-abc\ndef").is_err());
-        assert!(validate_key("sk-abc\r\ndef").is_err());
-        assert!(validate_key("sk-abc\tdef").is_err());
+        assert!(validate_key("sk-or-v1-0123456789abcdef 0123456789").is_err());
+        assert!(validate_key("sk-or-v1-0123456789abcdef\ndef0123456789").is_err());
+        assert!(validate_key("sk-or-v1-0123456789abcdef\r\ndef0123456789").is_err());
+        assert!(validate_key("sk-or-v1-0123456789abcdef\tdef0123456789").is_err());
+    }
+
+    #[test]
+    fn validate_key_enforces_length_and_ascii_charset() {
+        assert!(validate_key(&"a".repeat(19)).is_err());
+        assert!(validate_key(&"a".repeat(20)).is_ok());
+        assert!(validate_key(&"a".repeat(512)).is_ok());
+        assert!(validate_key(&"a".repeat(513)).is_err());
+        assert!(validate_key(&format!("sk-or-{}", "ä".repeat(20))).is_err());
+        assert!(validate_key(&format!("sk-or-{}", "a\u{7f}".repeat(20))).is_err());
     }
 
     #[test]

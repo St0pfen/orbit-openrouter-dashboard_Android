@@ -1,5 +1,5 @@
 use axum::body::{to_bytes, Body};
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{header, HeaderMap, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -75,10 +75,34 @@ async fn mock_chat(State(()): State<()>, h: HeaderMap, Json(body): Json<Value>) 
         )
             .into_response();
     }
+    if body["model"] == "text-error" {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            [(header::CONTENT_TYPE, "text/plain")],
+            "upstream boom",
+        )
+            .into_response();
+    }
     ([(header::CONTENT_TYPE, "text/event-stream")], SSE).into_response()
 }
 
 async fn mock_credits(State(()): State<()>, h: HeaderMap) -> Response {
+    let auth = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
+    if auth == Some("Bearer text-key") {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            [(header::CONTENT_TYPE, "text/plain")],
+            "upstream exploded",
+        )
+            .into_response();
+    }
+    if auth == Some("Bearer huge-key") {
+        return (
+            [(header::CONTENT_TYPE, "application/json")],
+            vec![b'x'; 10 * 1024 * 1024 + 1],
+        )
+            .into_response();
+    }
     if !authorized(&h) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
@@ -146,6 +170,7 @@ async fn spawn_mock() -> String {
         .route("/activity", get(mock_activity))
         .route("/generation", get(mock_generation))
         .route("/chat/completions", post(mock_chat))
+        .layer(DefaultBodyLimit::max(20 * 1024 * 1024))
         .with_state(());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -370,7 +395,6 @@ async fn static_routes_need_no_token() {
         ("/style.css", "prefers-color-scheme"),
         ("/app.js", "localStorage"),
         ("/lib.js", "MDLib"),
-        ("/uitest.html", "MDLib"),
     ] {
         let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
         let resp = app.clone().oneshot(req).await.unwrap();
@@ -378,4 +402,147 @@ async fn static_routes_need_no_token() {
         let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         assert!(String::from_utf8_lossy(&bytes).contains(needle), "{uri} missing {needle}");
     }
+}
+
+#[tokio::test]
+async fn uitest_route_is_debug_only() {
+    let app = test_app().await;
+    let req = Request::builder().uri("/uitest.html").body(Body::empty()).unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    if cfg!(debug_assertions) {
+        assert_eq!(resp.status(), StatusCode::OK);
+    } else {
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+}
+
+#[tokio::test]
+async fn security_headers_are_set_on_all_responses() {
+    let app = test_app().await;
+    for (uri, token) in [("/", false), ("/api/models", true), ("/api/models", false)] {
+        let mut req = Request::builder().uri(uri);
+        if token {
+            req = req.header("x-access-token", TOKEN);
+        }
+        let resp = app.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+        let h = resp.headers();
+        assert_eq!(h[header::X_CONTENT_TYPE_OPTIONS], "nosniff", "{uri}");
+        assert_eq!(h[header::X_FRAME_OPTIONS], "DENY", "{uri}");
+        assert_eq!(h[header::REFERRER_POLICY], "no-referrer", "{uri}");
+        let csp = h[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+        assert!(csp.contains("object-src 'none'"), "{csp}");
+        assert!(csp.contains("base-uri 'none'"), "{csp}");
+        assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
+        assert!(csp.contains("form-action 'self'"), "{csp}");
+        assert_eq!(h[header::CACHE_CONTROL], "no-store", "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn chat_json_parse_rejection_is_json_error() {
+    let app = test_app().await;
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/chat")
+        .header("x-access-token", TOKEN)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from("{not json"))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(resp.headers()[header::CONTENT_TYPE].to_str().unwrap().starts_with("application/json"));
+    let v = body_json(resp).await;
+    assert!(v["error"].is_string(), "{v}");
+}
+
+#[tokio::test]
+async fn chat_accepts_bodies_above_default_2mib_limit() {
+    let app = test_app().await;
+    let content = "a".repeat(3 * 1024 * 1024);
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/chat")
+        .header("x-access-token", TOKEN)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({"model": "m/one", "messages": [{"role": "user", "content": content}]})
+                .to_string(),
+        ))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    let status = resp.status();
+    let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+}
+
+#[tokio::test]
+async fn chat_rejects_bodies_above_16mib_with_json_error() {
+    let app = test_app().await;
+    let content = "a".repeat(16 * 1024 * 1024);
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/chat")
+        .header("x-access-token", TOKEN)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({"model": "m/one", "messages": [{"role": "user", "content": content}]})
+                .to_string(),
+        ))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(resp.headers()[header::CONTENT_TYPE].to_str().unwrap().starts_with("application/json"));
+    let v = body_json(resp).await;
+    assert!(v["error"].is_string(), "{v}");
+}
+
+#[tokio::test]
+async fn chat_non_json_upstream_error_is_wrapped_as_json() {
+    let app = test_app().await;
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/chat")
+        .header("x-access-token", TOKEN)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({"model": "text-error", "messages": [{"role": "user", "content": "hi"}]})
+                .to_string(),
+        ))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(resp.headers()[header::CONTENT_TYPE].to_str().unwrap().starts_with("application/json"));
+    let v = body_json(resp).await;
+    assert!(v["error"].as_str().unwrap().contains("upstream boom"), "{v}");
+}
+
+#[tokio::test]
+async fn non_json_upstream_get_error_is_wrapped_as_json() {
+    let base = spawn_mock().await;
+    let app = app(AppState::new("text-key", base, TOKEN));
+    let req = Request::builder()
+        .uri("/api/credits")
+        .header("x-access-token", TOKEN)
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(resp.headers()[header::CONTENT_TYPE].to_str().unwrap().starts_with("application/json"));
+    let v = body_json(resp).await;
+    assert!(v["error"].as_str().unwrap().contains("upstream exploded"), "{v}");
+}
+
+#[tokio::test]
+async fn oversized_upstream_json_get_is_rejected() {
+    let base = spawn_mock().await;
+    let app = app(AppState::new("huge-key", base, TOKEN));
+    let req = Request::builder()
+        .uri("/api/credits")
+        .header("x-access-token", TOKEN)
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    let v = body_json(resp).await;
+    assert!(v["error"].as_str().unwrap().contains("too large"), "{v}");
 }

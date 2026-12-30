@@ -86,7 +86,7 @@ One UI (`web/`), two runtimes:
 | Runtime | Purpose | Build |
 |---|---|---|
 | **Android app** (Tauri v2) | On-device APK/AAB; all HTTP in Rust (`src-tauri/src/tauri_app.rs`), web UI talks over Tauri IPC | `cargo tauri android build --apk` |
-| **`or-mobile`** (Axum) | Desktop/LAN preview at `http://<host>:8791`; the server proxies the API so the key never reaches the browser | `cargo run --release` |
+| **`or-mobile`** (Axum) | Desktop preview at `http://127.0.0.1:8791` (loopback by default; LAN opt-in via `HOST`/`PREVIEW_LAN`); the server proxies the API so the key never reaches the browser | `cargo run --release` |
 
 OpenRouter responses are trimmed to the fields the UI needs (`src/openrouter.rs`,
 shared by both runtimes: `/api/v1/models`, `/key`, `/credits`, `/activity`,
@@ -100,9 +100,14 @@ export OPENROUTER_API_KEY=sk-or-v1-…      # required
 APP_TOKEN=$(openssl rand -hex 16) cargo run --release
 ```
 
-Open `http://localhost:8791` and enter the printed access token. Environment:
-`OPENROUTER_API_KEY`, `OPENROUTER_BASE_URL`, `APP_TOKEN` (otherwise generated in
-`~/.config/openrouter-mobile/token`), `PORT`.
+Open `http://127.0.0.1:8791` and enter the access token. The token is **not printed
+to stdout/logs**: use your `APP_TOKEN`, or read the generated token from
+`~/.config/openrouter-mobile/token` (mode 0600). Environment: `OPENROUTER_API_KEY`,
+`OPENROUTER_BASE_URL`, `APP_TOKEN` (otherwise generated in
+`~/.config/openrouter-mobile/token`), `PORT` (default 8791), `HOST` (default
+`127.0.0.1`) or `PREVIEW_LAN=1` to bind `0.0.0.0`. `uitest.html` is only served
+in debug builds. The preview speaks plain HTTP; only expose it on LAN behind a
+trusted network.
 
 ### Build the Android app
 
