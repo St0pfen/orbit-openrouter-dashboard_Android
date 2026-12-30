@@ -2082,6 +2082,8 @@ name = "openrouter-mobile-app"
 version = "0.1.0"
 dependencies = [
  "futures-util",
+ "jni",
+ "ndk-context",
  "openrouter-mobile",
  "reqwest 0.12.28",
  "serde",

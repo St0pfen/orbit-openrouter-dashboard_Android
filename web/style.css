@@ -898,3 +898,30 @@ dialog::backdrop {
 }
 .msg-speak.speaking { background: var(--accent); color: #fff; }
 .msg-speak:disabled { opacity: .45; cursor: not-allowed; }
+/* ---- biometric app lock overlay ---- */
+.lock-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(8, 10, 14, 0.72);
+  backdrop-filter: blur(8px);
+}
+.lock-overlay[hidden] { display: none; }
+.lock-card {
+  width: 100%;
+  max-width: 320px;
+  padding: 20px;
+  border-radius: 16px;
+  background: var(--bg);
+  color: var(--fg);
+  text-align: center;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.35);
+}
+.lock-card h2 { margin: 0 0 8px; font-size: 18px; }
+.lock-note { margin: 0 0 10px; font-size: 13px; color: var(--muted); }
+.lock-note.err { color: #d9534f; min-height: 1em; }
+.lock-card button { min-height: 44px; width: 100%; }

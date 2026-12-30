@@ -1,13 +1,98 @@
-//! Plaintext key file, mode 0600, in the app-private config dir.
+//! On-device API key storage.
+//!
+//! Non-Android (desktop preview/tests): plaintext key file, mode 0600, in the
+//! app-private config dir.
+//! Android: AES-256-GCM ciphertext on disk; the encryption key is a
+//! non-exportable AndroidKeyStore key created by the Kotlin `KeyStoreCipher`
+//! class and invoked over JNI. Legacy plaintext files are migrated on first
+//! read (re-encrypted in place, so the plaintext file is gone).
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-// shortcut: plaintext on disk (0600, app-private dir); upgrade to Android Keystore / stronghold if keys must survive root or stronger at-rest protection is required.
+// shortcut: plaintext on disk (0600, app-private dir) on non-Android only; Android uses AndroidKeyStore AES-GCM.
 const COMMENT: &str = "# shortcut: plaintext key, upgrade to Android Keystore / stronghold";
+const ENC_MAGIC: &str = "# orbit-enc:v1 android-keystore aes-256-gcm";
 
-pub fn read_key(path: &Path) -> Option<String> {
-    let text = fs::read_to_string(path).ok()?;
+/// Cipher seam: real implementation is AndroidKeyStore via JNI, tests use a mock.
+pub trait KeyCipher {
+    fn encrypt(&self, plaintext: &str) -> io::Result<String>;
+    fn decrypt(&self, ciphertext: &str) -> io::Result<String>;
+}
+
+#[cfg(target_os = "android")]
+struct AndroidKeyStoreCipher;
+
+#[cfg(target_os = "android")]
+impl KeyCipher for AndroidKeyStoreCipher {
+    fn encrypt(&self, plaintext: &str) -> io::Result<String> {
+        android_jni::call("encrypt", plaintext)
+    }
+
+    fn decrypt(&self, ciphertext: &str) -> io::Result<String> {
+        android_jni::call("decrypt", ciphertext)
+    }
+}
+
+#[cfg(target_os = "android")]
+mod android_jni {
+    use jni::objects::{JObject, JString, JValue};
+    use jni::{JNIEnv, JavaVM};
+    use std::io;
+    use std::sync::OnceLock;
+
+    const CLASS: &str = "de/st0pfen/openroutermobile/KeyStoreCipher";
+    const SIGNATURE: &str = "(Ljava/lang/String;)Ljava/lang/String;";
+
+    static VM: OnceLock<JavaVM> = OnceLock::new();
+
+    fn jvm() -> io::Result<&'static JavaVM> {
+        if let Some(vm) = VM.get() {
+            return Ok(vm);
+        }
+        let ctx = ndk_context::android_context();
+        // SAFETY: ndk-context provides the process-wide JavaVM created by the app runtime.
+        let vm = unsafe { JavaVM::from_raw(ctx.vm().cast()) }
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("jni vm: {e}")))?;
+        Ok(VM.get_or_init(|| vm))
+    }
+
+    fn invoke(env: &mut JNIEnv, method: &str, input: &str) -> jni::errors::Result<String> {
+        let jinput = env.new_string(input)?;
+        let input_obj = JObject::from(jinput);
+        let obj = JValue::Object(&input_obj);
+        let result = env.call_static_method(CLASS, method, SIGNATURE, &[obj])?;
+        let out = result.l()?;
+        let jout = JString::from(out);
+        let text: String = env.get_string(&jout)?.into();
+        Ok(text)
+    }
+
+    pub(super) fn call(method: &str, input: &str) -> io::Result<String> {
+        let vm = jvm()?;
+        let mut env = vm
+            .attach_current_thread()
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("jni attach: {e}")))?;
+        invoke(&mut env, method, input)
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("keystore {method}: {e}")))
+    }
+}
+
+#[cfg(target_os = "android")]
+static ANDROID_CIPHER: AndroidKeyStoreCipher = AndroidKeyStoreCipher;
+
+fn active_cipher() -> Option<&'static dyn KeyCipher> {
+    #[cfg(target_os = "android")]
+    {
+        Some(&ANDROID_CIPHER)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        None
+    }
+}
+
+fn parse_plaintext(text: &str) -> Option<String> {
     let key: String = text
         .lines()
         .filter(|l| !l.trim_start().starts_with('#'))
@@ -20,6 +105,34 @@ pub fn read_key(path: &Path) -> Option<String> {
     } else {
         Some(key)
     }
+}
+
+fn encrypted_payload(text: &str) -> Option<&str> {
+    let mut lines = text.lines().map(str::trim);
+    if lines.next() != Some(ENC_MAGIC) {
+        return None;
+    }
+    lines.find(|l| !l.is_empty())
+}
+
+pub fn read_key(path: &Path) -> Option<String> {
+    read_key_with(path, active_cipher())
+}
+
+fn read_key_with(path: &Path, cipher: Option<&dyn KeyCipher>) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    if let Some(payload) = encrypted_payload(&text) {
+        let cipher = cipher?;
+        let key = cipher.decrypt(payload).ok()?;
+        let key = key.trim().to_string();
+        return if key.is_empty() { None } else { Some(key) };
+    }
+    let key = parse_plaintext(&text)?;
+    // Legacy plaintext: migrate to encrypted storage in place on Android.
+    if let Some(cipher) = cipher {
+        let _ = write_key_with(path, &key, Some(cipher));
+    }
+    Some(key)
 }
 
 /// Reject empty keys and keys containing whitespace or control characters.
@@ -54,12 +167,20 @@ fn tmp_path(path: &Path) -> PathBuf {
 /// and rename it over the target, so readers never see a truncated file and a
 /// pre-existing file can't keep looser permissions.
 pub fn write_key(path: &Path, key: &str) -> io::Result<()> {
+    write_key_with(path, key, active_cipher())
+}
+
+fn write_key_with(path: &Path, key: &str, cipher: Option<&dyn KeyCipher>) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
     let tmp = tmp_path(path);
     let _ = fs::remove_file(&tmp);
-    let result = write_and_rename(&tmp, path, key);
+    let content = match cipher {
+        Some(c) => format!("{ENC_MAGIC}\n{}\n", c.encrypt(key)?),
+        None => format!("{COMMENT}\n{key}\n"),
+    };
+    let result = write_and_rename(&tmp, path, &content);
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
@@ -67,7 +188,7 @@ pub fn write_key(path: &Path, key: &str) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn write_and_rename(tmp: &Path, path: &Path, key: &str) -> io::Result<()> {
+fn write_and_rename(tmp: &Path, path: &Path, content: &str) -> io::Result<()> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let mut f = fs::OpenOptions::new()
         .write(true)
@@ -76,8 +197,7 @@ fn write_and_rename(tmp: &Path, path: &Path, key: &str) -> io::Result<()> {
         .open(tmp)?;
     // 0600 is enforced even if a stale temp file somehow existed.
     f.set_permissions(fs::Permissions::from_mode(0o600))?;
-    writeln!(f, "{COMMENT}")?;
-    writeln!(f, "{key}")?;
+    write!(f, "{content}")?;
     f.flush()?;
     f.sync_all()?;
     drop(f);
@@ -85,8 +205,8 @@ fn write_and_rename(tmp: &Path, path: &Path, key: &str) -> io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn write_and_rename(tmp: &Path, path: &Path, key: &str) -> io::Result<()> {
-    fs::write(tmp, format!("{COMMENT}\n{key}\n"))?;
+fn write_and_rename(tmp: &Path, path: &Path, content: &str) -> io::Result<()> {
+    fs::write(tmp, content)?;
     fs::rename(tmp, path)
 }
 
@@ -107,6 +227,75 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("orm-keystore-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         dir.join("key")
+    }
+
+    /// Reversible fake cipher: proves the encryption seam and format without Android.
+    struct MockCipher;
+
+    impl KeyCipher for MockCipher {
+        fn encrypt(&self, plaintext: &str) -> io::Result<String> {
+            let hex: String = plaintext.bytes().map(|b| format!("{b:02x}")).collect();
+            Ok(format!("mock:{hex}"))
+        }
+
+        fn decrypt(&self, ciphertext: &str) -> io::Result<String> {
+            let hex = ciphertext
+                .strip_prefix("mock:")
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad mock token"))?;
+            if hex.len() % 2 != 0 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "bad hex"));
+            }
+            let bytes: Result<Vec<u8>, _> = (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
+                .collect();
+            String::from_utf8(
+                bytes.map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+            )
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+        }
+    }
+
+    const MOCK_KEY_A: &str = "MOCKKEYALPHA0123456789ABCDEFGHIJ";
+    const MOCK_KEY_B: &str = "MOCKKEYBRAVO0123456789ABCDEFGHIJ";
+
+    #[test]
+    fn cipher_roundtrip_hides_plaintext_and_requires_cipher() {
+        let path = tmp("cipher-roundtrip");
+        let mock = MockCipher;
+        write_key_with(&path, MOCK_KEY_A, Some(&mock)).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.starts_with(ENC_MAGIC));
+        assert!(!raw.contains(MOCK_KEY_A));
+        assert_eq!(
+            read_key_with(&path, Some(&mock)),
+            Some(MOCK_KEY_A.to_string())
+        );
+        // Without a cipher the encrypted file cannot be read.
+        assert_eq!(read_key_with(&path, None), None);
+        clear_key(&path).unwrap();
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn legacy_plaintext_is_migrated_on_read() {
+        let path = tmp("cipher-migrate");
+        let mock = MockCipher;
+        write_key_with(&path, MOCK_KEY_B, None).unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains(MOCK_KEY_B));
+        assert_eq!(
+            read_key_with(&path, Some(&mock)),
+            Some(MOCK_KEY_B.to_string())
+        );
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.starts_with(ENC_MAGIC));
+        assert!(!raw.contains(MOCK_KEY_B));
+        // Second read decrypts and still yields the key.
+        assert_eq!(
+            read_key_with(&path, Some(&mock)),
+            Some(MOCK_KEY_B.to_string())
+        );
+        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]

@@ -1860,6 +1860,40 @@ const NativeLib = {
   },
 };
 
+// App lock (biometric) state helpers. The toggle lives in localStorage; the
+// actual authentication is optional and only attempted when the native
+// biometric plugin exposes window.__TAURI__.biometric.authenticate.
+const LOCK_KEY = 'orm.lock';
+const LOCK_RESUME_MS = 15000;
+const LockLib = {
+  KEY: LOCK_KEY,
+  RESUME_MS: LOCK_RESUME_MS,
+  enabled(storage) {
+    try {
+      return !!storage && storage.getItem(LOCK_KEY) === '1';
+    } catch {
+      return false;
+    }
+  },
+  setEnabled(storage, on) {
+    try {
+      if (on) storage.setItem(LOCK_KEY, '1');
+      else storage.removeItem(LOCK_KEY);
+      return true;
+    } catch {
+      return false;
+    }
+  },
+  // Lock again on resume only after the app was hidden long enough to count as
+  // leaving it (avoids locking on transient system dialogs).
+  shouldLockOnResume(enabled, hiddenMs) {
+    return !!enabled && Number.isFinite(hiddenMs) && hiddenMs >= LOCK_RESUME_MS;
+  },
+  pluginAvailable(tauri) {
+    return !!(tauri && tauri.biometric && typeof tauri.biometric.authenticate === 'function');
+  },
+};
+
 globalThis.MDLib = MDLib;
 globalThis.ModelLib = ModelLib;
 globalThis.ActivityLib = ActivityLib;
@@ -1884,6 +1918,7 @@ globalThis.UsageLib = UsageLib;
 globalThis.EndpointLib = EndpointLib;
 globalThis.AudioLib = AudioLib;
 globalThis.NativeLib = NativeLib;
+globalThis.LockLib = LockLib;
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, A11yLib, ChatLib, OptionsLib, RoutingLib, StreamLib, RateLib, UtilLib, ImageLib, ShareLib, FormatLib, BudgetLib, FreeQuotaLib, UsageLib, EndpointLib, AudioLib, NativeLib };
+  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, A11yLib, ChatLib, OptionsLib, RoutingLib, StreamLib, RateLib, UtilLib, ImageLib, ShareLib, FormatLib, BudgetLib, FreeQuotaLib, UsageLib, EndpointLib, AudioLib, NativeLib, LockLib };
 }
