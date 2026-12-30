@@ -16,6 +16,16 @@ const TAURI = !!(window.__TAURI__ && window.__TAURI__.core);
 const invoke = TAURI ? window.__TAURI__.core.invoke : null;
 const chatEl = $('#chat'), input = $('#input'), sendBtn = $('#send'), sheet = $('#sheet');
 const hdr = () => ({ 'X-Access-Token': token });
+// Renderer-created links are https-only; always route them through the safe opener
+// (Tauri opener plugin or window.open with noopener) instead of navigating in-app.
+document.addEventListener('click', (e) => {
+  const t = e.target;
+  const a = t && typeof t.closest === 'function' ? t.closest('a[href]') : null;
+  if (!a) return;
+  e.preventDefault();
+  const url = a.getAttribute('href');
+  if (MDLib.safeUrl(url)) MDLib.openExternal(url);
+});
 let noticeTimer = null;
 function notice(msg) {
   const el = $('#notice');

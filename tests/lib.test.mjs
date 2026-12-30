@@ -68,6 +68,244 @@ test('parse: empty text yields no blocks', () => {
   assert.deepEqual(MDLib.parse('\n\n'), []);
 });
 
+test('parse: nested unordered list preserves indentation as children', () => {
+  const blocks = MDLib.parse('- alpha\n  - nested one\n  - nested two\n- beta');
+  assert.deepEqual(blocks, [
+    {
+      type: 'ul',
+      items: [
+        { text: 'alpha', children: [{ type: 'ul', items: ['nested one', 'nested two'] }] },
+        'beta',
+      ],
+    },
+  ]);
+});
+
+test('parse: deeply nested and mixed list types', () => {
+  const blocks = MDLib.parse('1. one\n   - sub a\n     1. deep\n   - sub b\n2. two');
+  assert.deepEqual(blocks, [
+    {
+      type: 'ol',
+      start: 1,
+      items: [
+        {
+          text: 'one',
+          children: [
+            { type: 'ul', items: [{ text: 'sub a', children: [{ type: 'ol', start: 1, items: ['deep'] }] }, 'sub b'] },
+          ],
+        },
+        'two',
+      ],
+    },
+  ]);
+});
+
+test('parse: tilde code fence', () => {
+  const blocks = MDLib.parse('~~~python\nprint(1)\n~~~');
+  assert.deepEqual(blocks, [{ type: 'code', lang: 'python', text: 'print(1)' }]);
+});
+
+test('parse: tilde fence may contain backticks', () => {
+  const blocks = MDLib.parse('~~~\na ``` b\n~~~');
+  assert.deepEqual(blocks, [{ type: 'code', lang: '', text: 'a ``` b' }]);
+});
+
+test('parse: indented code fence strips the fence indentation', () => {
+  const blocks = MDLib.parse('  ```js\n  let x = 1;\n  ```');
+  assert.deepEqual(blocks, [{ type: 'code', lang: 'js', text: 'let x = 1;' }]);
+});
+
+test('parse: space-indented code fence', () => {
+  const blocks = MDLib.parse('    ~~~sh\n    echo hi\n    ~~~');
+  assert.deepEqual(blocks, [{ type: 'code', lang: 'sh', text: 'echo hi' }]);
+});
+
+// ---- MDLib inline rendering (DOM stub) ----
+
+class FakeText {
+  constructor(t, doc) { this.nodeType = 3; this._t = t; this.ownerDocument = doc; }
+  get textContent() { return this._t; }
+  set textContent(v) { this._t = String(v); }
+}
+
+class FakeElement {
+  constructor(tag, doc) {
+    this.tagName = tag.toUpperCase();
+    this.nodeType = 1;
+    this.children = [];
+    this.attrs = {};
+    this.ownerDocument = doc;
+    this.style = {};
+  }
+  append(...nodes) {
+    for (const n of nodes) this.children.push(typeof n === 'string' ? new FakeText(n, this.ownerDocument) : n);
+  }
+  set textContent(v) {
+    this.children = v === '' || v == null ? [] : [new FakeText(String(v), this.ownerDocument)];
+  }
+  get textContent() { return this.children.map((c) => c.textContent).join(''); }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return this.attrs[k] != null ? this.attrs[k] : (this[k] != null ? String(this[k]) : null); }
+}
+
+class FakeDocument {
+  createElement(tag) { return new FakeElement(tag, this); }
+  createTextNode(t) { return new FakeText(t, this); }
+}
+
+const fakeDoc = new FakeDocument();
+const inline = (src) => {
+  const p = fakeDoc.createElement('p');
+  MDLib.appendInline(p, src);
+  return p;
+};
+const findAll = (node, tag, out = []) => {
+  if (node.tagName === tag.toUpperCase()) out.push(node);
+  for (const c of node.children || []) findAll(c, tag, out);
+  return out;
+};
+const describeInline = (node) => node.children.map((c) => {
+  if (c.nodeType === 3) return c.textContent;
+  if (c.tagName === 'A') return { tag: 'a', text: c.textContent, href: c.href, target: c.target, rel: c.rel };
+  if (c.tagName === 'IMG') return { tag: 'img', src: c.src, alt: c.alt };
+  if (c.tagName === 'EM' || c.tagName === 'STRONG' || c.tagName === 'CODE') return { tag: c.tagName.toLowerCase(), text: c.textContent };
+  return { tag: c.tagName.toLowerCase(), text: c.textContent };
+});
+
+test('inline: snake_case identifiers are not italicized', () => {
+  const p = inline('prompt_tokens and completion_tokens stay intact');
+  assert.equal(p.textContent, 'prompt_tokens and completion_tokens stay intact');
+  assert.equal(findAll(p, 'em').length, 0);
+});
+
+test('inline: a*b*c is not italicized', () => {
+  const p = inline('a*b*c');
+  assert.equal(p.textContent, 'a*b*c');
+  assert.equal(findAll(p, 'em').length, 0);
+});
+
+test('inline: emphasis and strong at word boundaries still work', () => {
+  const p = inline('*italic* and _also_ and **bold** and __strong__');
+  assert.deepEqual(describeInline(p), [
+    { tag: 'em', text: 'italic' },
+    ' and ',
+    { tag: 'em', text: 'also' },
+    ' and ',
+    { tag: 'strong', text: 'bold' },
+    ' and ',
+    { tag: 'strong', text: 'strong' },
+  ]);
+});
+
+test('inline: underscore inside words does not consume later emphasis', () => {
+  const p = inline('int my_value = 1; _real italic_');
+  assert.equal(p.textContent, 'int my_value = 1; real italic');
+  assert.equal(findAll(p, 'em').length, 1);
+  assert.equal(findAll(p, 'em')[0].textContent, 'real italic');
+});
+
+test('inline: https link renders as safe anchor', () => {
+  const p = inline('see [OpenRouter](https://openrouter.ai/models) now');
+  assert.equal(p.textContent, 'see OpenRouter now');
+  assert.deepEqual(describeInline(p), [
+    'see ',
+    { tag: 'a', text: 'OpenRouter', href: 'https://openrouter.ai/models', target: '_blank', rel: 'noopener noreferrer' },
+    ' now',
+  ]);
+});
+
+test('inline: link text may contain brackets and url may contain parentheses', () => {
+  const p = inline('[a [b] c](https://example.com/a_(b))');
+  const links = findAll(p, 'a');
+  assert.equal(links.length, 1);
+  assert.equal(links[0].textContent, 'a [b] c');
+  assert.equal(links[0].href, 'https://example.com/a_(b)');
+});
+
+test('inline: unsafe link urls are rejected and rendered as text', () => {
+  for (const url of [
+    'http://example.com',
+    'javascript:alert(1)',
+    'https://user:pass@example.com',
+    'https://user@example.com',
+    'https://example.com/a b',
+    'https://example.com/\u0000',
+    'https://example.com/\u001b[31m',
+    'data:text/html,<b>x</b>',
+  ]) {
+    const src = `[text](${url})`;
+    const p = inline(src);
+    assert.equal(findAll(p, 'a').length, 0, `expected no anchor for ${JSON.stringify(url)}`);
+    assert.equal(p.textContent, src, `expected raw text for ${JSON.stringify(url)}`);
+  }
+});
+
+test('inline: image with https url renders as img, not bang plus link', () => {
+  const p = inline('pic ![a cat](https://example.com/cat.png)');
+  assert.equal(findAll(p, 'a').length, 0);
+  const imgs = findAll(p, 'img');
+  assert.equal(imgs.length, 1);
+  assert.equal(imgs[0].src, 'https://example.com/cat.png');
+  assert.equal(imgs[0].alt, 'a cat');
+  assert.equal(p.textContent, 'pic ');
+  assert.ok(!p.textContent.includes('!'));
+});
+
+test('inline: image with unsafe url becomes a placeholder, not a link', () => {
+  const p = inline('![alt text](http://example.com/x.png)');
+  assert.equal(findAll(p, 'img').length, 0);
+  assert.equal(findAll(p, 'a').length, 0);
+  assert.equal(p.textContent, '[image: alt text]');
+});
+
+test('safeUrl: accepts only https without userinfo, whitespace or control chars', () => {
+  assert.equal(MDLib.safeUrl('https://example.com/path?q=1#h'), 'https://example.com/path?q=1#h');
+  for (const bad of [
+    'http://example.com', 'ftp://example.com', '//example.com', '/relative',
+    'https://u:p@example.com', 'https://u@example.com',
+    'https://example.com/\n', 'https://example.com/ x', 'https://example.com/\x7f',
+    'https://' + 'a'.repeat(3000) + '.com', '', null, 42,
+  ]) {
+    assert.equal(MDLib.safeUrl(bad), null, `expected reject ${JSON.stringify(bad)}`);
+  }
+});
+
+test('openExternal: prefers Tauri opener plugin when available', () => {
+  const calls = [];
+  const win = { __TAURI__: { opener: { openUrl: (u) => { calls.push(['tauri', u]); return Promise.resolve(); } } }, open: (...a) => calls.push(['window', ...a]) };
+  assert.equal(MDLib.openExternal('https://example.com', win), true);
+  assert.deepEqual(calls, [['tauri', 'https://example.com']]);
+});
+
+test('openExternal: falls back to window.open with noopener', () => {
+  const calls = [];
+  const win = { open: (...a) => { calls.push(a); } };
+  assert.equal(MDLib.openExternal('https://example.com/a', win), true);
+  assert.deepEqual(calls, [['https://example.com/a', '_blank', 'noopener,noreferrer']]);
+});
+
+test('openExternal: rejects unsafe urls without opening anything', () => {
+  const calls = [];
+  const win = { open: (...a) => calls.push(a) };
+  assert.equal(MDLib.openExternal('http://example.com', win), false);
+  assert.equal(MDLib.openExternal('javascript:alert(1)', win), false);
+  assert.deepEqual(calls, []);
+});
+
+test('render: nested list creates nested list elements', () => {
+  const doc = new FakeDocument();
+  const el = doc.createElement('div');
+  MDLib.render(el, '- a\n  - b\n  - c\n- d');
+  const lists = findAll(el, 'ul');
+  assert.equal(lists.length, 2);
+  const topItems = lists[0].children.filter((c) => c.tagName === 'LI');
+  assert.equal(topItems.length, 2);
+  assert.equal(topItems[0].children[0].textContent, 'a');
+  assert.equal(topItems[0].children[1], lists[1]);
+  const nestedItems = lists[1].children.filter((c) => c.tagName === 'LI');
+  assert.deepEqual(nestedItems.map((li) => li.textContent), ['b', 'c']);
+});
+
 // ---- ModelLib.contentText ----
 
 test('contentText: string returned as-is', () => {

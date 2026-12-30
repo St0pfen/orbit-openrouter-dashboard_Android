@@ -5,21 +5,63 @@ const MDLib = {
   parse(text) {
     const lines = String(text == null ? '' : text).replace(/\r\n?/g, '\n').split('\n');
     const blocks = [];
-    const fenceRe = /^```(\S*)\s*$/;
-    const closeRe = /^```\s*$/;
+    const fenceOpenRe = /^(\s*)(`{3,}|~{3,})(.*)$/;
     const headingRe = /^(#{1,6})\s+(.*)$/;
-    const ulRe = /^\s*[-*]\s+(.*)$/;
-    const olRe = /^\s*(\d+)[.)]\s+(.*)$/;
+    const listItemRe = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
+    const isFenceOpen = (line) => {
+      const m = line.match(fenceOpenRe);
+      if (!m) return null;
+      if (m[2][0] === '`' && m[3].includes('`')) return null;
+      return m;
+    };
+    const parseList = (entries, idx, indent) => {
+      const first = entries[idx];
+      const type = first.ordered ? 'ol' : 'ul';
+      const start = first.start;
+      const items = [];
+      let lastIdx = -1;
+      let cur = idx;
+      while (cur < entries.length) {
+        const e = entries[cur];
+        if (e.indent < indent) break;
+        if (e.indent > indent) {
+          if (lastIdx < 0) break;
+          const nested = parseList(entries, cur, e.indent);
+          const item = items[lastIdx];
+          if (typeof item === 'string') items[lastIdx] = { text: item, children: [nested.block] };
+          else item.children.push(nested.block);
+          cur = nested.next;
+          continue;
+        }
+        if ((e.ordered ? 'ol' : 'ul') !== type) break;
+        items.push(e.text);
+        lastIdx = items.length - 1;
+        cur++;
+      }
+      const block = type === 'ol' ? { type, start, items } : { type, items };
+      return { block, next: cur };
+    };
     let i = 0;
     while (i < lines.length) {
       const line = lines[i];
       if (!line.trim()) { i++; continue; }
-      const fence = line.match(fenceRe);
+      const fence = isFenceOpen(line);
       if (fence) {
-        const lang = fence[1] || '';
+        const indent = fence[1];
+        const marker = fence[2];
+        const ch = marker[0];
+        const minLen = marker.length;
+        const lang = fence[3].trim();
+        const closeRe = new RegExp('^\\s*' + (ch === '`' ? '`' : '~') + '{' + minLen + ',}\\s*$');
         const buf = [];
         i++;
-        while (i < lines.length && !closeRe.test(lines[i])) { buf.push(lines[i]); i++; }
+        while (i < lines.length && !closeRe.test(lines[i])) {
+          let l = lines[i];
+          let strip = 0;
+          while (strip < indent.length && l[strip] === ' ') strip++;
+          buf.push(l.slice(strip));
+          i++;
+        }
         if (i < lines.length) i++;
         blocks.push({ type: 'code', lang, text: buf.join('\n') });
         continue;
@@ -30,29 +72,34 @@ const MDLib = {
         i++;
         continue;
       }
-      if (ulRe.test(line)) {
-        const items = [];
-        while (i < lines.length && ulRe.test(lines[i])) {
-          items.push(lines[i].match(ulRe)[1].trim());
+      if (listItemRe.test(line)) {
+        const entries = [];
+        while (i < lines.length) {
+          const m = lines[i].match(listItemRe);
+          if (!m) break;
+          const indent = m[1].replace(/\t/g, '    ').length;
+          const marker = m[2];
+          const ordered = /\d/.test(marker);
+          entries.push({
+            indent,
+            ordered,
+            start: ordered ? parseInt(marker, 10) : 1,
+            text: m[3].trim(),
+          });
           i++;
         }
-        blocks.push({ type: 'ul', items });
-        continue;
-      }
-      if (olRe.test(line)) {
-        const start = parseInt(line.match(olRe)[1], 10);
-        const items = [];
-        while (i < lines.length && olRe.test(lines[i])) {
-          items.push(lines[i].match(olRe)[2].trim());
-          i++;
+        let idx = 0;
+        while (idx < entries.length) {
+          const res = parseList(entries, idx, entries[idx].indent);
+          blocks.push(res.block);
+          idx = res.next;
         }
-        blocks.push({ type: 'ol', start, items });
         continue;
       }
       const buf = [];
       while (i < lines.length && lines[i].trim()) {
         const l = lines[i];
-        if (buf.length && (fenceRe.test(l) || headingRe.test(l) || ulRe.test(l) || olRe.test(l))) break;
+        if (buf.length && (isFenceOpen(l) || headingRe.test(l) || listItemRe.test(l))) break;
         buf.push(l);
         i++;
       }
@@ -61,46 +108,180 @@ const MDLib = {
     return blocks;
   },
 
+  // Validate an external URL: https only, no userinfo, no whitespace/control
+  // chars, bounded length. Returns the original URL or null.
+  safeUrl(url) {
+    if (typeof url !== 'string') return null;
+    if (!url || url.length > 2048) return null;
+    if (/[\s\x00-\x1f\x7f\\]/.test(url)) return null;
+    if (!/^https:\/\//i.test(url)) return null;
+    let parsed;
+    try { parsed = new URL(url); } catch { return null; }
+    if (parsed.protocol !== 'https:') return null;
+    if (parsed.username || parsed.password) return null;
+    if (!parsed.hostname) return null;
+    return url;
+  },
+
+  // Open a validated https URL outside the app: Tauri opener plugin when
+  // available, otherwise window.open with noopener/noreferrer.
+  openExternal(url, win) {
+    const safe = MDLib.safeUrl(url);
+    if (!safe) return false;
+    const w = win || (typeof window !== 'undefined' ? window : null);
+    if (!w) return false;
+    const tauri = w.__TAURI__;
+    if (tauri && tauri.opener && typeof tauri.opener.openUrl === 'function') {
+      try {
+        const p = tauri.opener.openUrl(safe);
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    if (typeof w.open === 'function') {
+      w.open(safe, '_blank', 'noopener,noreferrer');
+      return true;
+    }
+    return false;
+  },
+
+  // Parse a markdown link/image starting at '['. Returns null when malformed.
+  parseLinkAt(src, start) {
+    let depth = 0;
+    let j = start;
+    for (; j < src.length; j++) {
+      const ch = src[j];
+      if (ch === '[') depth++;
+      else if (ch === ']') { depth--; if (depth === 0) break; }
+      else if (ch === '\n') return null;
+    }
+    if (j >= src.length || src[j + 1] !== '(') return null;
+    const label = src.slice(start + 1, j);
+    if (!label) return null;
+    let pdepth = 0;
+    let k = j + 1;
+    for (; k < src.length; k++) {
+      const ch = src[k];
+      if (ch === '(') pdepth++;
+      else if (ch === ')') { pdepth--; if (pdepth === 0) break; }
+      else if (ch === '\n') return null;
+    }
+    if (k >= src.length) return null;
+    return { label, url: src.slice(j + 2, k), end: k + 1 };
+  },
+
   // Build inline DOM nodes into parent using textContent only.
   appendInline(parent, text) {
     const doc = parent.ownerDocument || document;
     const src = String(text == null ? '' : text);
-    const re = /`([^`]+)`|\*\*([^*]+)\*\*|\*([^*]+)\*|_([^_]+)_|\[([^\]]+)\]\(([^)]+)\)/g;
-    let last = 0;
-    let m;
-    const pushText = (s) => {
-      if (s) parent.append(doc.createTextNode(s));
+    const isWord = (ch) => !!ch && /[A-Za-z0-9_]/.test(ch);
+    const isSpace = (ch) => !ch || /\s/.test(ch);
+    let i = 0;
+    let buf = '';
+    const pushText = (s) => { buf += s; };
+    const flush = () => {
+      if (buf) { parent.append(doc.createTextNode(buf)); buf = ''; }
     };
-    while ((m = re.exec(src))) {
-      pushText(src.slice(last, m.index));
-      last = re.lastIndex;
-      if (m[1] != null) {
-        const code = doc.createElement('code');
-        code.textContent = m[1];
-        parent.append(code);
-      } else if (m[2] != null) {
-        const b = doc.createElement('strong');
-        b.textContent = m[2];
-        parent.append(b);
-      } else if (m[3] != null || m[4] != null) {
-        const em = doc.createElement('em');
-        em.textContent = m[3] != null ? m[3] : m[4];
-        parent.append(em);
-      } else if (m[5] != null) {
-        const url = m[6];
-        if (/^https?:\/\//i.test(url)) {
-          const a = doc.createElement('a');
-          a.href = url;
-          a.target = '_blank';
-          a.rel = 'noopener noreferrer';
-          a.textContent = m[5];
-          parent.append(a);
-        } else {
-          pushText(m[0]);
+    while (i < src.length) {
+      const c = src[i];
+      if (c === '`') {
+        const end = src.indexOf('`', i + 1);
+        if (end > i + 1) {
+          flush();
+          const code = doc.createElement('code');
+          code.textContent = src.slice(i + 1, end);
+          parent.append(code);
+          i = end + 1;
+          continue;
         }
       }
+      if (c === '!' && src[i + 1] === '[') {
+        const p = MDLib.parseLinkAt(src, i + 1);
+        if (p) {
+          flush();
+          const safe = MDLib.safeUrl(p.url);
+          if (safe) {
+            const img = doc.createElement('img');
+            img.src = safe;
+            img.alt = p.label;
+            img.setAttribute('loading', 'lazy');
+            img.setAttribute('referrerpolicy', 'no-referrer');
+            parent.append(img);
+          } else {
+            parent.append(doc.createTextNode('[image: ' + p.label + ']'));
+          }
+          i = p.end;
+          continue;
+        }
+      }
+      if (c === '[') {
+        const p = MDLib.parseLinkAt(src, i);
+        if (p) {
+          flush();
+          const safe = MDLib.safeUrl(p.url);
+          if (safe) {
+            const a = doc.createElement('a');
+            a.href = safe;
+            a.target = '_blank';
+            a.rel = 'noopener noreferrer';
+            a.textContent = p.label;
+            parent.append(a);
+          } else {
+            parent.append(doc.createTextNode(src.slice(i, p.end)));
+          }
+          i = p.end;
+          continue;
+        }
+      }
+      if (c === '*' || c === '_') {
+        const prev = i > 0 ? src[i - 1] : '';
+        const next = src[i + 1] || '';
+        if (next === c) {
+          // strong: **text** or __text__
+          const afterOpen = src[i + 2] || '';
+          if (!isWord(prev) && prev !== c && !isSpace(afterOpen)) {
+            const close = src.indexOf(c + c, i + 2);
+            if (close > i + 2) {
+              const after = src[close + 2] || '';
+              const inner = src.slice(i + 2, close);
+              if (!isSpace(src[close - 1]) && !isWord(after) && after !== c && !isSpace(inner[0])) {
+                flush();
+                const b = doc.createElement('strong');
+                b.textContent = inner;
+                parent.append(b);
+                i = close + 2;
+                continue;
+              }
+            }
+          }
+        } else if (!isWord(prev) && !isSpace(next)) {
+          // emphasis: *text* or _text_
+          let j = i + 1;
+          let close = -1;
+          while ((j = src.indexOf(c, j)) >= 0) {
+            const after = src[j + 1] || '';
+            if (j > i + 1 && src[j - 1] !== c && !isSpace(src[j - 1]) && !isWord(after) && after !== c) {
+              close = j;
+              break;
+            }
+            j++;
+          }
+          if (close > 0) {
+            flush();
+            const em = doc.createElement('em');
+            em.textContent = src.slice(i + 1, close);
+            parent.append(em);
+            i = close + 1;
+            continue;
+          }
+        }
+      }
+      pushText(c);
+      i++;
     }
-    pushText(src.slice(last));
+    flush();
     return parent;
   },
 
@@ -130,6 +311,21 @@ const MDLib = {
         fallback();
       }
     };
+    const buildList = (b) => {
+      const list = doc.createElement(b.type);
+      if (b.type === 'ol' && b.start !== 1) list.start = b.start;
+      for (const item of b.items) {
+        const li = doc.createElement('li');
+        if (typeof item === 'string') {
+          MDLib.appendInline(li, item);
+        } else if (item && typeof item === 'object') {
+          MDLib.appendInline(li, item.text);
+          for (const child of item.children || []) li.append(buildList(child));
+        }
+        list.append(li);
+      }
+      return list;
+    };
     for (const b of MDLib.parse(text)) {
       if (b.type === 'code') {
         const pre = doc.createElement('pre');
@@ -147,14 +343,7 @@ const MDLib = {
         MDLib.appendInline(h, b.text);
         el.append(h);
       } else if (b.type === 'ul' || b.type === 'ol') {
-        const list = doc.createElement(b.type);
-        if (b.type === 'ol' && b.start !== 1) list.start = b.start;
-        for (const item of b.items) {
-          const li = doc.createElement('li');
-          MDLib.appendInline(li, item);
-          list.append(li);
-        }
-        el.append(list);
+        el.append(buildList(b));
       } else {
         const p = doc.createElement('p');
         MDLib.appendInline(p, b.text);
