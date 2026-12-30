@@ -1720,6 +1720,87 @@ const UtilLib = {
   },
 };
 
+
+const AudioLib = {
+  // Maps a recorded audio MIME type to the format name OpenRouter expects.
+  formatFromMime(mime) {
+    const m = String(mime || '').toLowerCase().split(';')[0].trim();
+    const map = {
+      'audio/webm': 'webm',
+      'audio/ogg': 'ogg',
+      'audio/mp4': 'm4a',
+      'audio/x-m4a': 'm4a',
+      'audio/m4a': 'm4a',
+      'audio/mpeg': 'mp3',
+      'audio/mp3': 'mp3',
+      'audio/wav': 'wav',
+      'audio/x-wav': 'wav',
+      'audio/wave': 'wav',
+      'audio/aac': 'aac',
+      'audio/flac': 'flac',
+      'audio/x-flac': 'flac',
+    };
+    return map[m] || null;
+  },
+
+  // Parses an audio data URL into { data, format } for the transcription API.
+  parseAudioDataUrl(url) {
+    if (typeof url !== 'string') return null;
+    const raw = url.trim();
+    if (!raw.startsWith('data:')) return null;
+    const comma = raw.indexOf(',');
+    if (comma < 0) return null;
+    const header = raw.slice(5, comma);
+    const parts = header.split(';');
+    const mime = parts[0];
+    const isBase64 = parts.slice(1).some((p) => p.trim().toLowerCase() === 'base64');
+    if (!isBase64) return null;
+    const format = this.formatFromMime(mime);
+    if (!format) return null;
+    const data = raw.slice(comma + 1).replace(/\s+/g, '');
+    if (!data || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) return null;
+    return { data, format };
+  },
+
+  // Builds the /audio/transcriptions request body.
+  buildSttBody(audio, opts) {
+    const o = opts || {};
+    let data = null, format = null;
+    if (typeof audio === 'string') {
+      const parsed = this.parseAudioDataUrl(audio);
+      if (!parsed) return null;
+      data = parsed.data;
+      format = parsed.format;
+    } else if (audio && typeof audio === 'object' && typeof audio.data === 'string') {
+      format = this.formatFromMime(audio.mime) || (typeof audio.format === 'string' ? audio.format : null);
+      data = audio.data.replace(/\s+/g, '');
+      if (!data || !format || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) return null;
+    } else {
+      return null;
+    }
+    const model = typeof o.model === 'string' && o.model.trim() ? o.model.trim() : 'openai/whisper-1';
+    return { model, input_audio: { data, format } };
+  },
+
+  // Builds the /audio/speech request body.
+  buildTtsBody(input, opts) {
+    const text = typeof input === 'string' ? input.trim() : '';
+    if (!text) return null;
+    const o = opts || {};
+    const model = typeof o.model === 'string' && o.model.trim() ? o.model.trim() : 'openai/gpt-4o-mini-tts';
+    const voice = typeof o.voice === 'string' && o.voice.trim() ? o.voice.trim() : 'alloy';
+    const format = typeof o.format === 'string' && o.format.trim() ? o.format.trim() : 'mp3';
+    return { model, voice, input: text, response_format: format };
+  },
+
+  // Builds a playable data URL from base64 audio returned by the backend.
+  audioDataUrl(base64, contentType) {
+    if (typeof base64 !== 'string' || !base64.trim()) return null;
+    const ct = typeof contentType === 'string' && contentType.trim() ? contentType.trim() : 'audio/mpeg';
+    return 'data:' + ct + ';base64,' + base64.trim();
+  },
+};
+
 globalThis.MDLib = MDLib;
 globalThis.ModelLib = ModelLib;
 globalThis.ActivityLib = ActivityLib;
@@ -1733,14 +1814,15 @@ globalThis.StreamLib = StreamLib;
 globalThis.RateLib = RateLib;
 globalThis.UtilLib = UtilLib;
 globalThis.ChatLib = ChatLib;
-globalThis.RoutingLib = RoutingLib;
 globalThis.OptionsLib = OptionsLib;
+globalThis.RoutingLib = RoutingLib;
 globalThis.ImageLib = ImageLib;
 globalThis.FormatLib = FormatLib;
 globalThis.BudgetLib = BudgetLib;
 globalThis.FreeQuotaLib = FreeQuotaLib;
 globalThis.UsageLib = UsageLib;
 globalThis.EndpointLib = EndpointLib;
+globalThis.AudioLib = AudioLib;
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, A11yLib, ChatLib, OptionsLib, RoutingLib, StreamLib, RateLib, UtilLib, ImageLib, FormatLib, BudgetLib, FreeQuotaLib, UsageLib, EndpointLib };
+  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, A11yLib, ChatLib, OptionsLib, RoutingLib, StreamLib, RateLib, UtilLib, ImageLib, FormatLib, BudgetLib, FreeQuotaLib, UsageLib, EndpointLib, AudioLib };
 }

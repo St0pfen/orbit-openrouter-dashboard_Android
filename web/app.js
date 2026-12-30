@@ -159,7 +159,14 @@ function bubbleEl(m) {
     det.innerHTML = '<summary>Reasoning</summary><div class="reason-text"></div>';
     const body = div('content'), sources = div('sources'), meta = div('meta');
     sources.hidden = true;
-    d.append(det, body, sources, meta);
+    const speak = document.createElement('button');
+    speak.type = 'button';
+    speak.className = 'msg-speak pill icon';
+    speak.textContent = '🔊';
+    speak.setAttribute('aria-label', 'Read aloud');
+    speak.title = 'Read aloud';
+    speak.onclick = () => toggleSpeak(m.content, speak);
+    d.append(det, body, sources, speak, meta);
     paint(d, m);
   } else if (m.role === 'user') {
     for (const url of imageUrlsOf(m.content)) {
@@ -219,6 +226,8 @@ function paint(d, m) {
   const toolCost = ChatLib.toolCost(u);
   if (toolCost != null) parts.push('tools $' + toolCost.toFixed(4));
   d.querySelector('.meta').textContent = parts.filter(Boolean).join(' · ');
+  const speak = d.querySelector('.msg-speak');
+  if (speak) speak.disabled = !m.content || !!m.streaming || speakLoading;
 }
 function scrollDown() { chatEl.scrollTop = chatEl.scrollHeight; stick = true; }
 // Track whether the user is near the bottom; auto-scroll only while they are.
@@ -2314,6 +2323,204 @@ input.addEventListener('keydown', (e) => {
     send();
   }
 });
+
+
+// ---- H3 dictation / read-aloud ----
+const micBtn = $('#micBtn');
+let recStream = null, recorder = null, recChunks = [], micBusy = false;
+let speakAudio = null, speakBtnEl = null, speakLoading = false;
+
+function micSupported() {
+  return typeof window.MediaRecorder !== 'undefined'
+    && typeof navigator !== 'undefined'
+    && navigator.mediaDevices
+    && typeof navigator.mediaDevices.getUserMedia === 'function';
+}
+
+function setMicState(recording, busy) {
+  if (!micBtn) return;
+  micBtn.classList.toggle('recording', !!recording);
+  micBtn.setAttribute('aria-pressed', recording ? 'true' : 'false');
+  micBtn.setAttribute('aria-label', recording ? 'Stop recording' : 'Record voice message');
+  micBtn.title = recording ? 'Stop recording' : 'Record voice message';
+  micBtn.disabled = !!busy;
+}
+
+function stopMicTracks() {
+  if (recStream) {
+    for (const t of recStream.getTracks()) { try { t.stop(); } catch {} }
+  }
+  recStream = null;
+}
+
+function blobToDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const fr = new FileReader();
+    fr.onload = () => resolve(String(fr.result || ''));
+    fr.onerror = () => reject(fr.error || new Error('could not read recording'));
+    fr.readAsDataURL(blob);
+  });
+}
+
+function insertDictation(text) {
+  const t = String(text || '').trim();
+  if (!t) return;
+  const v = input.value;
+  input.value = v && !/\s$/.test(v) ? v + ' ' + t : v + t;
+  autoGrow();
+  input.focus();
+}
+
+async function transcribeAudio(dataUrl) {
+  let result;
+  if (TAURI) {
+    result = await invoke('transcribe', { audio: dataUrl });
+  } else {
+    const res = await fetch('/api/transcribe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...hdr() },
+      body: JSON.stringify({ audio: dataUrl }),
+    });
+    if (res.status === 401) {
+      const err = new Error('unauthorized');
+      err.unauthorized = true;
+      throw err;
+    }
+    if (!res.ok) throw new Error(await errorText(res));
+    result = await res.json();
+  }
+  insertDictation(result && result.text);
+}
+
+async function toggleMic() {
+  if (micBusy) return;
+  if (recorder && recorder.state === 'recording') {
+    try { recorder.stop(); } catch {}
+    return;
+  }
+  if (!micSupported()) return;
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (e) {
+    notice('Microphone unavailable: ' + ((e && e.message) || e));
+    return;
+  }
+  const mimes = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus'];
+  const mime = typeof MediaRecorder.isTypeSupported === 'function'
+    ? mimes.find((m) => MediaRecorder.isTypeSupported(m))
+    : '';
+  let rec;
+  try {
+    rec = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+  } catch (e) {
+    stopMicTracks();
+    stream.getTracks().forEach((t) => { try { t.stop(); } catch {} });
+    notice('Recording unavailable: ' + ((e && e.message) || e));
+    return;
+  }
+  recStream = stream;
+  recorder = rec;
+  recChunks = [];
+  rec.ondataavailable = (ev) => {
+    if (ev && ev.data && ev.data.size) recChunks.push(ev.data);
+  };
+  rec.onerror = (ev) => {
+    notice('Recording failed: ' + ((ev && ev.error && ev.error.message) || 'error'));
+    stopMicTracks();
+    setMicState(false, false);
+    recorder = null;
+  };
+  rec.onstop = async () => {
+    const blob = new Blob(recChunks, { type: rec.mimeType || mime || 'audio/webm' });
+    recChunks = [];
+    recorder = null;
+    stopMicTracks();
+    micBusy = true;
+    setMicState(false, true);
+    try {
+      if (!blob.size) throw new Error('empty recording');
+      const dataUrl = await blobToDataUrl(blob);
+      await transcribeAudio(dataUrl);
+    } catch (e) {
+      if (e && e.unauthorized) { showToken(loadMeta); }
+      else notice('Transcription failed: ' + ((e && e.message) || e));
+    } finally {
+      micBusy = false;
+      setMicState(false, false);
+    }
+  };
+  try {
+    rec.start();
+    setMicState(true, false);
+  } catch (e) {
+    stopMicTracks();
+    recorder = null;
+    notice('Recording failed: ' + ((e && e.message) || e));
+    setMicState(false, false);
+  }
+}
+
+function stopSpeak() {
+  if (speakAudio) {
+    try { speakAudio.pause(); } catch {}
+    speakAudio = null;
+  }
+  if (speakBtnEl) speakBtnEl.classList.remove('speaking');
+  speakBtnEl = null;
+}
+
+async function toggleSpeak(text, btn) {
+  if (speakAudio && speakBtnEl === btn) { stopSpeak(); return; }
+  if (speakLoading) return;
+  const body = AudioLib.buildTtsBody(text);
+  if (!body) return;
+  stopSpeak();
+  speakLoading = true;
+  if (btn) btn.classList.add('speaking');
+  let audio = null;
+  try {
+    let result;
+    if (TAURI) {
+      result = await invoke('speak', { input: body.input });
+    } else {
+      const res = await fetch('/api/speech', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...hdr() },
+        body: JSON.stringify({ input: body.input }),
+      });
+      if (res.status === 401) {
+        const err = new Error('unauthorized');
+        err.unauthorized = true;
+        throw err;
+      }
+      if (!res.ok) throw new Error(await errorText(res));
+      result = await res.json();
+    }
+    const url = AudioLib.audioDataUrl(result && result.audio_base64, result && result.content_type);
+    if (!url) throw new Error('no audio returned');
+    audio = new Audio(url);
+    speakAudio = audio;
+    speakBtnEl = btn || null;
+    audio.onended = () => { if (speakAudio === audio) stopSpeak(); };
+    audio.onerror = () => { if (speakAudio === audio) { stopSpeak(); notice('Read aloud failed: playback error'); } };
+    await audio.play();
+  } catch (e) {
+    if (speakAudio === audio) stopSpeak();
+    if (btn) btn.classList.remove('speaking');
+    if (e && e.unauthorized) showToken(loadMeta);
+    else notice('Read aloud failed: ' + ((e && e.message) || e));
+  } finally {
+    speakLoading = false;
+    if (btn) btn.classList.remove('speaking');
+    if (speakAudio && speakBtnEl === btn) btn.classList.add('speaking');
+  }
+}
+
+if (micBtn && micSupported()) {
+  micBtn.hidden = false;
+  micBtn.onclick = toggleMic;
+}
 
 // ---- init ----
 window.addEventListener('offline', () => {

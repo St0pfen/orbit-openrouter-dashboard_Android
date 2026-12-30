@@ -253,6 +253,45 @@ async fn mock_endpoints(
     .into_response()
 }
 
+async fn mock_transcriptions(State(()): State<()>, h: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !authorized(&h) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if body["model"] != json!("openai/whisper-1")
+        || body["input_audio"]["data"] != json!("QUJD")
+        || body["input_audio"]["format"] != json!("webm")
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": "bad transcription request"}})),
+        )
+            .into_response();
+    }
+    Json(json!({
+        "text": "hello world",
+        "usage": {"seconds": 1.2, "total_tokens": 5, "cost": 0.0001}
+    }))
+    .into_response()
+}
+
+async fn mock_speech(State(()): State<()>, h: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !authorized(&h) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if body["model"] != json!("openai/gpt-4o-mini-tts")
+        || body["voice"] != json!("alloy")
+        || body["response_format"] != json!("mp3")
+        || body["input"] != json!("say hi")
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": "bad speech request"}})),
+        )
+            .into_response();
+    }
+    ([(header::CONTENT_TYPE, "audio/mpeg")], b"ID3".to_vec()).into_response()
+}
+
 async fn spawn_mock() -> String {
     let router = Router::new()
         .route("/models", get(mock_models))
@@ -262,6 +301,8 @@ async fn spawn_mock() -> String {
         .route("/activity", get(mock_activity))
         .route("/generation", get(mock_generation))
         .route("/chat/completions", post(mock_chat))
+        .route("/audio/transcriptions", post(mock_transcriptions))
+        .route("/audio/speech", post(mock_speech))
         .layer(DefaultBodyLimit::max(20 * 1024 * 1024))
         .with_state(());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -875,4 +916,68 @@ async fn chat_forwards_provider_routing() {
     let resp = app.oneshot(plain).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(body_json(resp).await, json!({ "provider": null }));
+}
+
+#[tokio::test]
+async fn transcribe_posts_audio_and_returns_text() {
+    let app = test_app().await;
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/transcribe")
+        .header("x-access-token", TOKEN)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"audio": "data:audio/webm;codecs=opus;base64,QUJD"}).to_string()))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = body_json(resp).await;
+    assert_eq!(v["text"], json!("hello world"));
+    assert_eq!(v["usage"]["total_tokens"], json!(5));
+}
+
+#[tokio::test]
+async fn transcribe_rejects_invalid_audio_without_upstream() {
+    let app = test_app().await;
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/transcribe")
+        .header("x-access-token", TOKEN)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"audio": "not-a-data-url"}).to_string()))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(resp).await, json!({"error": "invalid audio data"}));
+}
+
+#[tokio::test]
+async fn speech_returns_base64_audio() {
+    let app = test_app().await;
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/speech")
+        .header("x-access-token", TOKEN)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"input": "say hi"}).to_string()))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(resp).await,
+        json!({"audio_base64": "SUQz", "content_type": "audio/mpeg"})
+    );
+}
+
+#[tokio::test]
+async fn speech_rejects_empty_input() {
+    let app = test_app().await;
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/speech")
+        .header("x-access-token", TOKEN)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"input": "   "}).to_string()))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }

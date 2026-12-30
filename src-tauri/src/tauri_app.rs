@@ -3,8 +3,9 @@ use crate::stream_logic::{error_message, pump, CancelToken, StreamEvent};
 use futures_util::StreamExt;
 use openrouter_mobile::http_error::format_http_error;
 use openrouter_mobile::openrouter::{
-    chat_request_body, endpoint_path, trim_activity, trim_credits, trim_endpoints,
-    trim_generation, trim_key, trim_models, web_search_tools, ChatOptions,
+    base64_encode, chat_request_body, endpoint_path, speech_request_body, transcription_request_body,
+    trim_activity, trim_credits, trim_endpoints, trim_generation, trim_key, trim_models,
+    web_search_tools, ChatOptions,
 };
 use openrouter_mobile::{REQUEST_TIMEOUT, STREAM_HANDSHAKE_TIMEOUT};
 use serde_json::{json, Value};
@@ -210,6 +211,86 @@ async fn generation(state: State<'_, AppState>, id: String) -> Result<Value, Str
     Ok(trim_generation(&v))
 }
 
+
+#[tauri::command]
+async fn transcribe(
+    state: State<'_, AppState>,
+    audio: String,
+    model: Option<String>,
+) -> Result<Value, String> {
+    let key = state.key()?;
+    let body = transcription_request_body(&audio, model.as_deref())
+        .ok_or_else(|| "invalid audio data".to_string())?;
+    let resp = state
+        .request(reqwest::Method::POST, "/audio/transcriptions", &key)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("upstream request failed: {e}"))?;
+    let status = resp.status();
+    let retry_after = resp
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("upstream read failed: {e}"))?;
+    if !status.is_success() {
+        return Err(format_http_error(status.as_u16(), retry_after.as_deref(), &text));
+    }
+    let v: Value =
+        serde_json::from_str(&text).map_err(|_| "invalid upstream response".to_string())?;
+    let mut out = json!({"text": v["text"].as_str().unwrap_or("")});
+    if !v["usage"].is_null() {
+        out["usage"] = v["usage"].clone();
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+async fn speak(
+    state: State<'_, AppState>,
+    input: String,
+    model: Option<String>,
+    voice: Option<String>,
+) -> Result<Value, String> {
+    let key = state.key()?;
+    let body = speech_request_body(&input, model.as_deref(), voice.as_deref())
+        .ok_or_else(|| "empty input".to_string())?;
+    let resp = state
+        .request(reqwest::Method::POST, "/audio/speech", &key)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("upstream request failed: {e}"))?;
+    let status = resp.status();
+    let retry_after = resp
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("audio/mpeg")
+        .to_string();
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("upstream read failed: {e}"))?;
+    if !status.is_success() {
+        let text = String::from_utf8_lossy(&bytes);
+        return Err(format_http_error(status.as_u16(), retry_after.as_deref(), &text));
+    }
+    Ok(json!({
+        "audio_base64": base64_encode(&bytes),
+        "content_type": content_type,
+    }))
+}
+
 #[tauri::command]
 fn has_mgmt_key(state: State<AppState>) -> bool {
     read_key(&state.mgmt_key_path).is_some()
@@ -387,7 +468,9 @@ pub fn run() {
             has_mgmt_key,
             save_mgmt_key,
             chat,
-            cancel_chat
+            cancel_chat,
+            transcribe,
+            speak
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
