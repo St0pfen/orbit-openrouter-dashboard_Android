@@ -5,6 +5,7 @@ let convs = StorageLib.safeParseArray(localStorage.getItem(CONV_KEY));
 let logs = StorageLib.safeParseArray(localStorage.getItem(LOG_KEY));
 let favs = StorageLib.safeParseArray(localStorage.getItem(FAVS_KEY));
 let pendingImages = [];
+let imageInflight = 0;
 let modelFilter = 'all', modelSort = 'name';
 let curId = localStorage.getItem(CUR_KEY), model = localStorage.getItem(MODEL_KEY) || '';
 let abort = null, streaming = false, afterToken = null, sheetMode = '';
@@ -882,44 +883,81 @@ function renderPending() {
     el.append(wrap);
   });
 }
-function downscaleImage(file) {
+const IMAGE_MAX_DIM = 1568;
+function loadImageFallback(file) {
   return new Promise((resolve, reject) => {
     const fr = new FileReader();
     fr.onerror = () => reject(fr.error || new Error('read failed'));
     fr.onload = () => {
       const img = new Image();
-      img.onerror = () => reject(new Error('invalid image'));
-      img.onload = () => {
-        const max = 1568;
-        let w = img.naturalWidth, h = img.naturalHeight;
-        if (w > max || h > max) {
-          const s = Math.min(max / w, max / h);
-          w = Math.max(1, Math.round(w * s));
-          h = Math.max(1, Math.round(h * s));
-        }
-        const cv = document.createElement('canvas');
-        cv.width = w;
-        cv.height = h;
-        const ctx = cv.getContext('2d');
-        ctx.fillStyle = '#fff';
-        ctx.fillRect(0, 0, w, h);
-        ctx.drawImage(img, 0, 0, w, h);
-        resolve(cv.toDataURL('image/jpeg', 0.8));
-      };
+      img.onerror = () => reject(new Error('unsupported or corrupt image'));
+      img.onload = () => resolve(img);
       img.src = fr.result;
     };
     fr.readAsDataURL(file);
   });
 }
+async function decodeImage(file) {
+  if (typeof createImageBitmap === 'function') {
+    // Let the decoder downscale large images instead of decoding them at full size.
+    try {
+      return await createImageBitmap(file, { resizeWidth: IMAGE_MAX_DIM, resizeQuality: 'high' });
+    } catch {
+      try { return await createImageBitmap(file); } catch { /* fall back to <img> */ }
+    }
+  }
+  return loadImageFallback(file);
+}
+async function downscaleImage(file) {
+  const src = await decodeImage(file);
+  try {
+    const max = IMAGE_MAX_DIM;
+    const srcW = src.naturalWidth || src.width, srcH = src.naturalHeight || src.height;
+    let w = srcW, h = srcH;
+    if (!w || !h) throw new Error('invalid image dimensions');
+    if (w > max || h > max) {
+      const s = Math.min(max / w, max / h);
+      w = Math.max(1, Math.round(w * s));
+      h = Math.max(1, Math.round(h * s));
+    }
+    const cv = document.createElement('canvas');
+    cv.width = w;
+    cv.height = h;
+    const ctx = cv.getContext('2d');
+    if (!ctx) throw new Error('canvas unavailable');
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, w, h);
+    ctx.drawImage(src, 0, 0, w, h);
+    return cv.toDataURL('image/jpeg', 0.8);
+  } finally {
+    if (src && typeof src.close === 'function') src.close();
+  }
+}
 $('#attachBtn').onclick = () => $('#fileInput').click();
 $('#fileInput').addEventListener('change', async (e) => {
   const files = Array.from(e.target.files || []);
   e.target.value = '';
-  for (const f of files) {
-    if (pendingImages.length >= 4) break;
-    try { pendingImages.push(await downscaleImage(f)); } catch {}
+  // Count attached images plus in-flight decodes so concurrent selections
+  // cannot overshoot the image quota.
+  const plan = ImageLib.planSelection(files, pendingImages.length + imageInflight);
+  const messages = plan.rejected.map((r) => r.message);
+  if (plan.skipped > 0) {
+    messages.push(`Up to ${ImageLib.MAX_IMAGES} images allowed — ${plan.skipped} not added.`);
   }
-  renderPending();
+  imageInflight += plan.accepted.length;
+  for (const f of plan.accepted) {
+    try {
+      const url = await downscaleImage(f);
+      pendingImages.push(url);
+    } catch (err) {
+      const name = (f && f.name) || 'image';
+      messages.push(`${name} could not be added (unsupported or corrupt image).`);
+    } finally {
+      imageInflight--;
+      renderPending();
+    }
+  }
+  if (messages.length) notice(messages.join(' '));
 });
 
 // ---- chat ----
