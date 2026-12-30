@@ -1029,6 +1029,147 @@ const ImageLib = {
   },
 };
 
+
+const BUDGET_MONTH_RE = /^\d{4}-\d{2}$/;
+
+const BudgetLib = {
+  // Sum activity usage rows whose UTC date falls in `month` (YYYY-MM).
+  monthSpend(days, month) {
+    if (!Array.isArray(days) || typeof month !== 'string' || !BUDGET_MONTH_RE.test(month)) return 0;
+    let sum = 0;
+    for (const d of days) {
+      if (!d) continue;
+      const date = String(d.date || '').slice(0, 10);
+      if (!isValidDate(date) || date.slice(0, 7) !== month) continue;
+      const u = Number(d.usage);
+      if (Number.isFinite(u)) sum += u;
+    }
+    return sum;
+  },
+
+  // Straight-line month-end projection from spend so far and the UTC day of month.
+  projectMonth(spent, dayOfMonth, daysInMonth) {
+    const s = Number(spent), day = Number(dayOfMonth), total = Number(daysInMonth);
+    if (!Number.isFinite(s) || s <= 0) return 0;
+    if (!Number.isFinite(day) || day < 1 || !Number.isFinite(total) || total < 1) return 0;
+    return (s / day) * total;
+  },
+
+  // Compare spend in the last 7 UTC days (ending today) with the prior 7 days.
+  trend(days, today) {
+    const zero = { current: 0, previous: 0, delta: 0, pct: null };
+    let todayStr = typeof today === 'string' && isValidDate(today) ? today : null;
+    if (!todayStr && today instanceof Date && !isNaN(today.getTime())) {
+      todayStr = dayStr(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate()));
+    }
+    if (!todayStr || !Array.isArray(days)) return zero;
+    const todayMs = dayMs(todayStr);
+    const curStart = todayMs - 6 * DAY_MS;
+    const prevStart = todayMs - 13 * DAY_MS;
+    let current = 0, previous = 0;
+    for (const d of days) {
+      if (!d) continue;
+      const date = String(d.date || '').slice(0, 10);
+      if (!isValidDate(date)) continue;
+      const ms = dayMs(date);
+      const u = Number(d.usage);
+      if (!Number.isFinite(u)) continue;
+      if (ms >= curStart && ms <= todayMs) current += u;
+      else if (ms >= prevStart && ms < curStart) previous += u;
+    }
+    const delta = current - previous;
+    const pct = previous > 0 ? (delta / previous) * 100 : null;
+    return { current, previous, delta, pct };
+  },
+
+  budgetStatus(spent, limit) {
+    const lim = Number(limit);
+    const s = Number(spent);
+    if (!Number.isFinite(lim) || lim <= 0) {
+      return { limit: 0, spent: Number.isFinite(s) && s > 0 ? s : 0, pct: 0, level: 'none' };
+    }
+    const sp = Number.isFinite(s) && s > 0 ? s : 0;
+    const pct = (sp / lim) * 100;
+    let level = 'ok';
+    if (pct >= 100) level = 'over';
+    else if (pct >= 80) level = 'high';
+    else if (pct >= 50) level = 'warn';
+    return { limit: lim, spent: sp, pct, level };
+  },
+
+  // Highest threshold (50/80/100) crossed when moving from prevPct to pct.
+  crossed(prevPct, pct) {
+    const prev = Number.isFinite(Number(prevPct)) ? Number(prevPct) : 0;
+    const cur = Number(pct);
+    if (!Number.isFinite(cur)) return null;
+    let hit = null;
+    for (const t of [50, 80, 100]) {
+      if (prev < t && cur >= t) hit = t;
+    }
+    return hit;
+  },
+
+  chatSpend(messages) {
+    if (!Array.isArray(messages)) return 0;
+    let sum = 0;
+    for (const m of messages) {
+      const c = m && m.usage ? Number(m.usage.cost) : NaN;
+      if (Number.isFinite(c)) sum += c;
+    }
+    return sum;
+  },
+};
+
+const FREE_MINUTE_MS = 60000;
+const FREE_DAY_MS = 86400000;
+
+const FreeQuotaLib = {
+  defaultLimits: { perMinute: 20, perDay: 50 },
+
+  // Best-effort local timestamps for requests to :free models.
+  record(events, now) {
+    const t = now == null ? Date.now() : Number(now);
+    if (!Number.isFinite(t)) return [];
+    const kept = (Array.isArray(events) ? events : [])
+      .map(Number)
+      .filter((x) => Number.isFinite(x) && x >= t - FREE_DAY_MS && x <= t);
+    kept.push(t);
+    return kept;
+  },
+
+  counts(events, now) {
+    const t = now == null ? Date.now() : Number(now);
+    const out = { minute: 0, day: 0 };
+    if (!Number.isFinite(t) || !Array.isArray(events)) return out;
+    for (const e of events) {
+      const x = Number(e);
+      if (!Number.isFinite(x)) continue;
+      if (x >= t - FREE_MINUTE_MS) out.minute++;
+      if (x >= t - FREE_DAY_MS) out.day++;
+    }
+    return out;
+  },
+
+  status(events, now, limits) {
+    const t = now == null ? Date.now() : Number(now);
+    const o = limits || {};
+    const perMinute = Number(o.perMinute) > 0 ? Number(o.perMinute) : FreeQuotaLib.defaultLimits.perMinute;
+    const perDay = Number(o.perDay) > 0 ? Number(o.perDay) : FreeQuotaLib.defaultLimits.perDay;
+    const c = FreeQuotaLib.counts(events, t);
+    const minuteWarning = c.minute >= perMinute;
+    const dayWarning = c.day >= perDay;
+    return {
+      minute: c.minute,
+      day: c.day,
+      perMinute,
+      perDay,
+      minuteWarning,
+      dayWarning,
+      warning: minuteWarning || dayWarning,
+    };
+  },
+};
+
 const FormatLib = {
   money(v, digits) {
     if (v == null || v === '') return '—';
@@ -1119,6 +1260,8 @@ globalThis.UtilLib = UtilLib;
 globalThis.ChatLib = ChatLib;
 globalThis.ImageLib = ImageLib;
 globalThis.FormatLib = FormatLib;
+globalThis.BudgetLib = BudgetLib;
+globalThis.FreeQuotaLib = FreeQuotaLib;
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, A11yLib, ChatLib, StreamLib, RateLib, UtilLib, ImageLib, FormatLib };
+  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, A11yLib, ChatLib, StreamLib, RateLib, UtilLib, ImageLib, FormatLib, BudgetLib, FreeQuotaLib };
 }
