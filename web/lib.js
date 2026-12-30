@@ -478,6 +478,35 @@ const BackLib = {
   },
 };
 
+const A11yLib = {
+  // Accessible name for the favourite toggle, including model name and state.
+  starLabel(name, pressed) {
+    const label = String(name == null ? '' : name).trim() || 'model';
+    return (pressed ? 'Remove ' : 'Add ') + label + (pressed ? ' from favourites' : ' to favourites');
+  },
+
+  // aria-pressed value for toggle chips.
+  chipPressed(activeId, id) {
+    return String(activeId) === String(id);
+  },
+
+  // Keyboard keys that activate a role="button" element.
+  isActivationKey(key) {
+    return key === 'Enter' || key === ' ' || key === 'Spacebar';
+  },
+
+  // Short status text for the polite live region (never streamed content).
+  liveMessage(kind) {
+    const map = {
+      start: 'Assistant is responding',
+      done: 'Response complete',
+      stopped: 'Response stopped',
+      error: 'Request failed',
+    };
+    return map[kind] || '';
+  },
+};
+
 const UtilLib = {
   // True when the scroll container is within `threshold` px of its bottom.
   nearBottom(scrollTop, clientHeight, scrollHeight, threshold) {
@@ -522,7 +551,8 @@ globalThis.StorageLib = StorageLib;
 globalThis.SseLib = SseLib;
 globalThis.BackLib = BackLib;
 globalThis.MetaLib = MetaLib;
+globalThis.A11yLib = A11yLib;
 globalThis.UtilLib = UtilLib;
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, UtilLib };
+  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, A11yLib, UtilLib };
 }

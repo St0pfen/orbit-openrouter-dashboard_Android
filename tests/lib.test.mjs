@@ -6,7 +6,7 @@ import path from 'node:path';
 
 const require = createRequire(import.meta.url);
 const here = path.dirname(fileURLToPath(import.meta.url));
-const { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, UtilLib } = require(path.join(here, '..', 'web', 'lib.js'));
+const { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, A11yLib, UtilLib } = require(path.join(here, '..', 'web', 'lib.js'));
 
 // ---- MDLib.parse ----
 
@@ -693,4 +693,33 @@ test('debounce: cancel drops a pending call', async () => {
   fn.cancel();
   await sleep(40);
   assert.deepEqual(calls, []);
+});
+
+// ---- A11yLib ----
+
+test('a11y: star label includes model name and pressed state', () => {
+  assert.equal(A11yLib.starLabel('Claude Sonnet', false), 'Add Claude Sonnet to favourites');
+  assert.equal(A11yLib.starLabel('Claude Sonnet', true), 'Remove Claude Sonnet from favourites');
+  assert.equal(A11yLib.starLabel('', false), 'Add model to favourites');
+});
+
+test('a11y: chip pressed reflects active filter', () => {
+  assert.equal(A11yLib.chipPressed('fav', 'fav'), true);
+  assert.equal(A11yLib.chipPressed('fav', 'all'), false);
+  assert.equal(A11yLib.chipPressed(30, '30'), true);
+});
+
+test('a11y: activation keys are Enter and Space', () => {
+  assert.equal(A11yLib.isActivationKey('Enter'), true);
+  assert.equal(A11yLib.isActivationKey(' '), true);
+  assert.equal(A11yLib.isActivationKey('a'), false);
+  assert.equal(A11yLib.isActivationKey('Escape'), false);
+});
+
+test('a11y: live messages are short status strings', () => {
+  assert.equal(A11yLib.liveMessage('start'), 'Assistant is responding');
+  assert.equal(A11yLib.liveMessage('done'), 'Response complete');
+  assert.equal(A11yLib.liveMessage('stopped'), 'Response stopped');
+  assert.equal(A11yLib.liveMessage('error'), 'Request failed');
+  assert.equal(A11yLib.liveMessage('unknown'), '');
 });

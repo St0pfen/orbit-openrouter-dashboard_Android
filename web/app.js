@@ -26,6 +26,30 @@ function notice(msg) {
   noticeTimer = setTimeout(() => { el.hidden = true; }, 5000);
 }
 const QUOTA_MSG = 'Device storage is full — some data could not be saved.';
+let liveTimer = null;
+function announce(kind) {
+  const el = $('#live');
+  if (!el) return;
+  const msg = A11yLib.liveMessage(kind);
+  if (!msg) return;
+  clearTimeout(liveTimer);
+  el.textContent = '';
+  liveTimer = setTimeout(() => { el.textContent = msg; }, 30);
+}
+function activateOnKey(el, fn) {
+  el.addEventListener('keydown', (e) => {
+    if (e.target !== el) return;
+    if (A11yLib.isActivationKey(e.key)) {
+      e.preventDefault();
+      fn(e);
+    }
+  });
+}
+function errNote(text) {
+  const d = div('sheet-note err', text);
+  d.setAttribute('role', 'alert');
+  return d;
+}
 function save() {
   let quota = false;
   const onQuota = () => { quota = true; };
@@ -78,6 +102,7 @@ function bubbleEl(m) {
     if (text) d.append(div('msg-text', text));
   } else {
     d.textContent = ModelLib.contentText(m.content);
+    if (m.role === 'error') d.setAttribute('role', 'alert');
   }
   return d;
 }
@@ -238,8 +263,16 @@ function applyMode() {
   $('#tokenHint').textContent = 'Stored on this device. Create a key at openrouter.ai/keys.';
   $('#tokenInput').placeholder = 'sk-or-…';
 }
+function setAppInert(on) {
+  for (const sel of ['#appHeader', '#chat', '#pending', '#notice', '#appFooter']) {
+    const el = $(sel);
+    if (el) el.inert = on;
+  }
+}
 function showToken(retry) {
   if (retry) afterToken = retry;
+  if (sheet.open) sheet.close();
+  setAppInert(true);
   $('#tokenScreen').hidden = false;
   $('#tokenInput').value = '';
   $('#tokenInput').focus();
@@ -258,6 +291,7 @@ $('#tokenForm').addEventListener('submit', async (e) => {
   }
   keyStored = true;
   $('#tokenScreen').hidden = true;
+  setAppInert(false);
   $('#tokenInput').value = '';
   const retry = afterToken;
   afterToken = null;
@@ -284,18 +318,24 @@ function toggleFav(id) {
   if (i >= 0) favs.splice(i, 1); else favs.push(id);
   StorageLib.write(localStorage, FAVS_KEY, JSON.stringify(favs), () => notice(QUOTA_MSG));
 }
+let sheetOpener = null;
 function openSheet(title, mode) {
+  if (!sheet.open) sheetOpener = document.activeElement;
   sheetMode = mode;
   activeLog = null;
   $('#sheetTitle').textContent = title;
   const search = $('#search');
   search.hidden = mode !== 'models' && mode !== 'logs';
   search.placeholder = mode === 'logs' ? 'Search logs…' : 'Search models…';
+  search.setAttribute('aria-label', mode === 'logs' ? 'Search logs' : 'Search models');
   search.value = '';
   debouncedSearch.cancel();
   if (mode === 'activity') lastActivityRows = null;
   fillSheet();
   if (!sheet.open) sheet.showModal();
+  const titleEl = $('#sheetTitle');
+  titleEl.tabIndex = -1;
+  (search.hidden ? titleEl : search).focus();
   syncBackGuard();
 }
 function fillSheet() {
@@ -309,7 +349,7 @@ function fillSheet() {
     if (meta.modelsStatus === 'error' && meta.modelsError) {
       const err = meta.modelsError;
       const prefix = err.kind === 'offline' ? 'You appear to be offline. ' : '';
-      body.append(div('sheet-note err', (prefix + 'Could not load models. ' + (err.message || '')).trim()));
+      body.append(errNote((prefix + 'Could not load models. ' + (err.message || '')).trim()));
       const retry = document.createElement('button');
       retry.className = 'row retry-btn';
       retry.textContent = 'Retry';
@@ -329,14 +369,19 @@ function fillSheet() {
     const toolbar = div('model-filters');
     for (const [label, id] of [['All', 'all'], ['★ Favs', 'fav'], ['Free', 'free'], ['Vision', 'vision']]) {
       const chip = document.createElement('button');
-      chip.className = 'chip' + (modelFilter === id ? ' active' : '');
+      chip.type = 'button';
+      const pressed = A11yLib.chipPressed(modelFilter, id);
+      chip.className = 'chip' + (pressed ? ' active' : '');
       chip.textContent = label;
+      chip.setAttribute('aria-pressed', String(pressed));
       chip.onclick = () => { modelFilter = id; fillSheet(); };
       toolbar.append(chip);
     }
     const sortBtn = document.createElement('button');
+    sortBtn.type = 'button';
     sortBtn.className = 'chip sort-toggle';
     sortBtn.textContent = 'Sort: ' + (modelSort === 'price' ? 'Price' : 'Name');
+    sortBtn.setAttribute('aria-pressed', String(modelSort === 'price'));
     sortBtn.onclick = () => { modelSort = modelSort === 'name' ? 'price' : 'name'; fillSheet(); };
     toolbar.append(sortBtn);
     body.append(toolbar);
@@ -344,6 +389,9 @@ function fillSheet() {
     for (const m of list) {
       const b = document.createElement('div');
       b.className = 'row' + (m.id === model ? ' selected' : '');
+      b.setAttribute('role', 'button');
+      b.tabIndex = 0;
+      if (m.id === model) b.setAttribute('aria-current', 'true');
       const top = document.createElement('div');
       top.className = 'row-top';
       const name = document.createElement('span');
@@ -353,16 +401,20 @@ function fillSheet() {
       ctx.className = 'ctx';
       ctx.textContent = ctxLabel(m.context_length);
       const star = document.createElement('button');
+      star.type = 'button';
       const isFav = favs.includes(m.id);
       star.className = 'star' + (isFav ? ' on' : '');
       star.textContent = isFav ? '★' : '☆';
-      star.setAttribute('aria-label', 'Favourite');
+      star.setAttribute('aria-label', A11yLib.starLabel(m.name || m.id, isFav));
+      star.setAttribute('aria-pressed', String(isFav));
       star.onclick = (e) => {
         e.stopPropagation();
         toggleFav(m.id);
         const on = favs.includes(m.id);
         star.className = 'star' + (on ? ' on' : '');
         star.textContent = on ? '★' : '☆';
+        star.setAttribute('aria-label', A11yLib.starLabel(m.name || m.id, on));
+        star.setAttribute('aria-pressed', String(on));
         if (modelFilter === 'fav' && !on) b.remove();
       };
       top.append(name, ctx, star);
@@ -375,7 +427,9 @@ function fillSheet() {
         badges.append(s);
       }
       b.append(top, div('row-sub', m.id), div('row-sub', priceLabel(m)), badges);
-      b.onclick = () => { model = m.id; save(); setModelLabel(); sheet.close(); };
+      const choose = () => { model = m.id; save(); setModelLabel(); sheet.close(); };
+      b.onclick = choose;
+      activateOnKey(b, choose);
       body.append(b);
     }
     if (!list.length) body.append(div('sheet-note', 'No matching models.'));
@@ -485,7 +539,7 @@ async function renderCredits(body) {
   } catch (e) {
     if (sheetMode !== 'credits') return;
     body.innerHTML = '';
-    body.append(div('sheet-note err', String((e && e.message) || e)));
+    body.append(errNote(String((e && e.message) || e)));
   }
 }
 
@@ -500,6 +554,7 @@ function renderMgmtForm(body) {
   const input = document.createElement('input');
   input.type = 'password';
   input.placeholder = 'Management key';
+  input.setAttribute('aria-label', 'Management key');
   input.autocomplete = 'off';
   input.required = true;
   const btn = document.createElement('button');
@@ -562,7 +617,7 @@ async function renderActivity(body) {
     } catch (e) {
       if (sheetMode !== 'activity') return;
       body.innerHTML = '';
-      body.append(div('sheet-note err', String((e && e.message) || e)));
+      body.append(errNote(String((e && e.message) || e)));
       return;
     }
   }
@@ -576,11 +631,18 @@ function paintActivity(body) {
   const chips = [];
   for (const n of [7, 14, 30]) {
     const chip = document.createElement('button');
-    chip.className = 'chip' + (activityDays === n ? ' active' : '');
+    chip.type = 'button';
+    const pressed = A11yLib.chipPressed(activityDays, n);
+    chip.className = 'chip' + (pressed ? ' active' : '');
     chip.textContent = n + 'd';
+    chip.setAttribute('aria-pressed', String(pressed));
     chip.onclick = () => {
       activityDays = n;
-      for (const [d, c] of chips) c.classList.toggle('active', d === n);
+      for (const [d, c] of chips) {
+        const on = A11yLib.chipPressed(n, d);
+        c.classList.toggle('active', on);
+        c.setAttribute('aria-pressed', String(on));
+      }
       paintActivityList(list);
     };
     chips.push([n, chip]);
@@ -595,6 +657,7 @@ function paintActivity(body) {
   modelInput.type = 'search';
   modelInput.className = 'activity-model';
   modelInput.placeholder = 'Filter model…';
+  modelInput.setAttribute('aria-label', 'Filter model');
   modelInput.autocomplete = 'off';
   modelInput.value = activityModel;
   modelInput.addEventListener('input', () => { activityModel = modelInput.value; paintActivityList(list); });
@@ -713,10 +776,13 @@ function renderLogs(body) {
   for (const e of filtered) {
     const row = document.createElement('div');
     row.className = 'row log-row';
+    row.setAttribute('role', 'button');
+    row.tabIndex = 0;
     const txt = document.createElement('span');
     txt.className = 'log-row-text';
     txt.textContent = logRowText(e);
     const del = document.createElement('button');
+    del.type = 'button';
     del.className = 'log-del';
     del.textContent = '✕';
     del.setAttribute('aria-label', 'Delete log entry');
@@ -729,7 +795,9 @@ function renderLogs(body) {
       fillSheet();
     };
     row.append(txt, del);
-    row.onclick = () => { activeLog = e; fillSheet(); };
+    const openLog = () => { activeLog = e; fillSheet(); };
+    row.onclick = openLog;
+    activateOnKey(row, openLog);
     body.append(row);
   }
 }
@@ -775,7 +843,7 @@ async function renderLogDetail(body, e) {
   } catch (err) {
     if (activeLog !== e) return;
     server.innerHTML = '';
-    server.append(div('sheet-note err', String((err && err.message) || err)));
+    server.append(errNote(String((err && err.message) || err)));
   }
 }
 
@@ -791,7 +859,14 @@ function newChat() {
 }
 $('#sheetClose').onclick = () => sheet.close();
 sheet.addEventListener('click', (e) => { if (e.target === sheet) sheet.close(); });
-sheet.addEventListener('close', () => { activeLog = null; syncBackGuard(); });
+sheet.addEventListener('close', () => {
+  activeLog = null;
+  syncBackGuard();
+  if (sheetOpener && sheetOpener.isConnected && typeof sheetOpener.focus === 'function') {
+    sheetOpener.focus();
+  }
+  sheetOpener = null;
+});
 
 // ---- hardware back routing ----
 function backState() {
@@ -819,8 +894,10 @@ function syncBackGuard() {
 }
 function hideToken() {
   $('#tokenScreen').hidden = true;
+  setAppInert(false);
   $('#tokenInput').value = '';
   afterToken = null;
+  syncBackGuard();
 }
 function stopStream() {
   if (!streaming) return;
@@ -967,6 +1044,7 @@ async function send() {
   scrollDown();
   abort = TAURI ? null : new AbortController();
   setStreaming(true);
+  announce('start');
   let failed = false, streamCancelled = false, streamGenId = '';
   const startedAt = Date.now();
   cancelStream = () => { streamCancelled = true; };
@@ -1042,6 +1120,7 @@ async function send() {
     cancelPaint();
     msg.streaming = false;
     setStreaming(false);
+    announce(failed ? 'error' : streamCancelled ? 'stopped' : 'done');
     if (!failed) {
       const hasContent = !!(msg.content || msg.reasoning);
       if (!msg.content && !msg.reasoning) msg.content = '(no content)';
