@@ -464,6 +464,21 @@ dialog::backdrop {
   overflow-wrap: anywhere;
 }
 .sheet-note.err { color: var(--err); }
+.notice {
+  position: fixed;
+  left: 50%;
+  bottom: 84px;
+  transform: translateX(-50%);
+  max-width: calc(100% - 24px);
+  padding: 8px 12px;
+  border: 1px solid var(--glass-border);
+  border-radius: 10px;
+  background-color: var(--glass-strong);
+  box-shadow: var(--glass-shadow);
+  color: var(--err);
+  font-size: 13px;
+  z-index: 10;
+}
 .credits-big {
   margin: 8px 6px 6px;
   padding: 14px 12px 12px;

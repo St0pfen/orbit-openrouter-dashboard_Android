@@ -1,11 +1,9 @@
 const $ = (s) => document.querySelector(s);
 const TOKEN_KEY = 'orm.token', CONV_KEY = 'orm.convs', CUR_KEY = 'orm.cur', MODEL_KEY = 'orm.model', LOG_KEY = 'orm.logs', FAVS_KEY = 'orm.favs';
 let token = localStorage.getItem(TOKEN_KEY) || '', models = [];
-let convs = JSON.parse(localStorage.getItem(CONV_KEY) || '[]');
-let logs = JSON.parse(localStorage.getItem(LOG_KEY) || '[]');
-if (!Array.isArray(logs)) logs = [];
-let favs = JSON.parse(localStorage.getItem(FAVS_KEY) || '[]');
-if (!Array.isArray(favs)) favs = [];
+let convs = StorageLib.safeParseArray(localStorage.getItem(CONV_KEY));
+let logs = StorageLib.safeParseArray(localStorage.getItem(LOG_KEY));
+let favs = StorageLib.safeParseArray(localStorage.getItem(FAVS_KEY));
 let pendingImages = [];
 let modelFilter = 'all', modelSort = 'name';
 let curId = localStorage.getItem(CUR_KEY), model = localStorage.getItem(MODEL_KEY) || '';
@@ -16,10 +14,32 @@ const TAURI = !!(window.__TAURI__ && window.__TAURI__.core);
 const invoke = TAURI ? window.__TAURI__.core.invoke : null;
 const chatEl = $('#chat'), input = $('#input'), sendBtn = $('#send'), sheet = $('#sheet');
 const hdr = () => ({ 'X-Access-Token': token });
+let noticeTimer = null;
+function notice(msg) {
+  const el = $('#notice');
+  if (!el) return;
+  el.textContent = msg;
+  el.hidden = false;
+  clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => { el.hidden = true; }, 5000);
+}
+const QUOTA_MSG = 'Device storage is full — some data could not be saved.';
 function save() {
-  localStorage.setItem(CONV_KEY, JSON.stringify(convs));
-  if (curId) localStorage.setItem(CUR_KEY, curId);
-  if (model) localStorage.setItem(MODEL_KEY, model);
+  let quota = false;
+  const onQuota = () => { quota = true; };
+  let ok = StorageLib.write(localStorage, CONV_KEY, JSON.stringify(convs), onQuota);
+  if (!ok && quota) {
+    // Retry without older image attachments so the text of the chat survives.
+    const compact = StorageLib.stripImageData(convs, { keepLatest: true });
+    ok = StorageLib.write(localStorage, CONV_KEY, JSON.stringify(compact), onQuota);
+  }
+  if (!ok && quota) {
+    const bare = StorageLib.stripImageData(convs, { keepLatest: false });
+    ok = StorageLib.write(localStorage, CONV_KEY, JSON.stringify(bare), onQuota);
+  }
+  if (quota) notice(QUOTA_MSG);
+  if (curId) StorageLib.write(localStorage, CUR_KEY, curId, () => {});
+  if (model) StorageLib.write(localStorage, MODEL_KEY, model, () => {});
 }
 function cur() {
   let c = convs.find((c) => c.id === curId);
@@ -173,7 +193,7 @@ function div(cls, text) {
 function toggleFav(id) {
   const i = favs.indexOf(id);
   if (i >= 0) favs.splice(i, 1); else favs.push(id);
-  localStorage.setItem(FAVS_KEY, JSON.stringify(favs));
+  StorageLib.write(localStorage, FAVS_KEY, JSON.stringify(favs), () => notice(QUOTA_MSG));
 }
 function openSheet(title, mode) {
   sheetMode = mode;
@@ -516,7 +536,7 @@ function paintActivityList(list) {
 }
 
 function saveLogs() {
-  localStorage.setItem(LOG_KEY, JSON.stringify(logs));
+  StorageLib.write(localStorage, LOG_KEY, JSON.stringify(logs), () => notice(QUOTA_MSG));
 }
 function addLog(entry) {
   logs.unshift(entry);
@@ -754,13 +774,13 @@ async function send() {
   const node = bubbleEl(msg);
   chatEl.append(node);
   scrollDown();
-  save();
   abort = TAURI ? null : new AbortController();
   setStreaming(true);
   let failed = false, streamCancelled = false, streamGenId = '';
   const startedAt = Date.now();
   cancelStream = () => { streamCancelled = true; };
   try {
+    save();
     if (TAURI) {
       activeStream = ++streamSeq;
       let streamErr = null;
