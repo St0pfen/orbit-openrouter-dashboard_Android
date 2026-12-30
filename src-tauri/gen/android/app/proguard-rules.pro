@@ -19,3 +19,9 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+# Classes reached from Rust/JNI or by Tauri's reflection: must keep names.
+-keep class de.st0pfen.openroutermobile.KeyStoreCipher { *; }
+-keep class de.st0pfen.openroutermobile.ShortcutPlugin { *; }
+-keep class de.st0pfen.openroutermobile.ShareTargetPlugin { *; }
+-keep class de.st0pfen.openroutermobile.OrbitTileService { *; }
+-keep class de.st0pfen.openroutermobile.OrbitShortcuts { *; }
