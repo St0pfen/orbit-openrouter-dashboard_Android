@@ -227,8 +227,28 @@ const ModelLib = {
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
+const DAY_MS = 86400000;
+const dayMs = (date) => {
+  const p = date.split('-').map(Number);
+  return Date.UTC(p[0], p[1] - 1, p[2]);
+};
+const dayStr = (ms) => {
+  const d = new Date(ms);
+  const p = (n) => String(n).padStart(2, '0');
+  return d.getUTCFullYear() + '-' + p(d.getUTCMonth() + 1) + '-' + p(d.getUTCDate());
+};
+
 const ActivityLib = {
-  // Group activity rows into days inside a lookback window ending at the newest row date.
+  // True when there is no cached fetch or the cache is older than ttlMs.
+  needsRefresh(fetchedAt, now, ttlMs) {
+    if (fetchedAt == null || !Number.isFinite(Number(fetchedAt))) return true;
+    const ttl = Number(ttlMs) > 0 ? Number(ttlMs) : 0;
+    const t = now == null ? Date.now() : Number(now);
+    return t - Number(fetchedAt) >= ttl;
+  },
+
+  // Group activity rows into UTC days inside a lookback window ending at today
+  // (UTC). Missing days inside the window are filled with zero entries.
   aggregate(rows, opts) {
     const o = opts || {};
     const days = Number(o.days) > 0 ? Math.floor(Number(o.days)) : 30;
@@ -239,21 +259,26 @@ const ActivityLib = {
     const zero = { requests: 0, tokens: 0, usage: 0, prompt_tokens: 0, completion_tokens: 0, avg: 0 };
     if (!valid.length) return { days: [], total: { ...zero }, byModel: [] };
 
-    let newest = valid[0].date;
-    for (const x of valid) if (x.date > newest) newest = x.date;
-    const n = newest.split('-').map(Number);
-    const startMs = Date.UTC(n[0], n[1] - 1, n[2]) - (days - 1) * 86400000;
-    const startMsOf = (date) => {
-      const p = date.split('-').map(Number);
-      return Date.UTC(p[0], p[1] - 1, p[2]);
-    };
+    let todayMs;
+    if (typeof o.today === 'string' && DATE_RE.test(o.today)) {
+      todayMs = dayMs(o.today);
+    } else if (o.today instanceof Date && !isNaN(o.today.getTime())) {
+      todayMs = Date.UTC(o.today.getUTCFullYear(), o.today.getUTCMonth(), o.today.getUTCDate());
+    } else {
+      const now = new Date();
+      todayMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+    }
+    const startMs = todayMs - (days - 1) * DAY_MS;
 
     const byDate = new Map();
     const byModelMap = new Map();
     const total = { requests: 0, tokens: 0, usage: 0, prompt_tokens: 0, completion_tokens: 0, avg: 0 };
+    let included = 0;
     for (const { row, date } of valid) {
-      if (startMsOf(date) < startMs) continue;
+      const ms = dayMs(date);
+      if (ms < startMs || ms > todayMs) continue;
       if (model && String(row.model || '').toLowerCase().indexOf(model) < 0) continue;
+      included++;
       if (!byDate.has(date)) {
         byDate.set(date, { date, requests: 0, tokens: 0, usage: 0, prompt_tokens: 0, completion_tokens: 0, models: [] });
       }
@@ -284,11 +309,18 @@ const ActivityLib = {
       total.completion_tokens += completion;
     }
     total.avg = total.requests > 0 ? total.usage / total.requests : 0;
-    const out = [...byDate.values()].sort((a, b) => b.date.localeCompare(a.date));
-    for (const d of out) d.models.sort((a, b) => String(a.model || '').localeCompare(String(b.model || '')));
     const byModel = [...byModelMap.values()].sort(
       (a, b) => b.usage - a.usage || a.model.localeCompare(b.model)
     );
+    if (!included) return { days: [], total, byModel };
+    for (let ms = startMs; ms <= todayMs; ms += DAY_MS) {
+      const date = dayStr(ms);
+      if (!byDate.has(date)) {
+        byDate.set(date, { date, requests: 0, tokens: 0, usage: 0, prompt_tokens: 0, completion_tokens: 0, models: [] });
+      }
+    }
+    const out = [...byDate.values()].sort((a, b) => b.date.localeCompare(a.date));
+    for (const d of out) d.models.sort((a, b) => String(a.model || '').localeCompare(String(b.model || '')));
     return { days: out, total, byModel };
   },
 };
