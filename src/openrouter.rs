@@ -183,6 +183,21 @@ pub fn parse_event(line: &str) -> Vec<SseEvent> {
     vec![SseEvent::Delta { content, reasoning, id }]
 }
 
+/// Stable opaque session id derived from a conversation id (FNV-1a 32-bit).
+/// Matches UsageLib.sessionIdFor in web/lib.js; carries no user data.
+pub fn session_id_for(conv_id: &str) -> String {
+    let s = conv_id.trim();
+    if s.is_empty() {
+        return String::new();
+    }
+    let mut h: u32 = 2166136261;
+    for b in s.as_bytes() {
+        h ^= *b as u32;
+        h = h.wrapping_mul(16777619);
+    }
+    format!("orbit-{h:08x}")
+}
+
 /// Build the upstream /chat/completions request body for a streaming chat.
 /// Always asks for usage in the final SSE chunk.
 pub fn chat_request_body(
@@ -190,6 +205,7 @@ pub fn chat_request_body(
     messages: &[Value],
     temperature: Option<f64>,
     max_completion_tokens: Option<u32>,
+    session_id: Option<&str>,
 ) -> Value {
     let mut body = json!({
         "model": model,
@@ -202,6 +218,9 @@ pub fn chat_request_body(
     }
     if let Some(m) = max_completion_tokens {
         body["max_completion_tokens"] = json!(m);
+    }
+    if let Some(s) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        body["session_id"] = json!(s);
     }
     body
 }
@@ -400,7 +419,7 @@ mod tests {
     #[test]
     fn chat_body_requests_stream_usage() {
         let msgs = vec![json!({"role": "user", "content": "hi"})];
-        let body = chat_request_body("m/one", &msgs, None, None);
+        let body = chat_request_body("m/one", &msgs, None, None, None);
         assert_eq!(
             body,
             json!({
@@ -410,10 +429,32 @@ mod tests {
                 "stream_options": {"include_usage": true}
             })
         );
-        let opts = chat_request_body("m/one", &msgs, Some(0.5), Some(64));
+        let opts = chat_request_body("m/one", &msgs, Some(0.5), Some(64), None);
         assert_eq!(opts["temperature"], json!(0.5));
         assert_eq!(opts["max_completion_tokens"], json!(64));
         assert_eq!(opts["stream_options"]["include_usage"], json!(true));
+    }
+
+    #[test]
+    fn chat_body_forwards_session_id_only_when_non_empty() {
+        let msgs = vec![json!({"role": "user", "content": "hi"})];
+        let with = chat_request_body("m/one", &msgs, None, None, Some("  orbit-38b29a05  "));
+        assert_eq!(with["session_id"], json!("orbit-38b29a05"));
+        let blank = chat_request_body("m/one", &msgs, None, None, Some("   "));
+        assert!(blank.get("session_id").is_none());
+        let none = chat_request_body("m/one", &msgs, None, None, None);
+        assert!(none.get("session_id").is_none());
+    }
+
+    #[test]
+    fn session_id_for_matches_js_and_hides_input() {
+        assert_eq!(session_id_for("abc123"), "orbit-38b29a05");
+        assert_eq!(session_id_for("conv-1"), "orbit-a8fecafd");
+        assert_eq!(session_id_for("  abc123  "), "orbit-38b29a05");
+        assert_eq!(session_id_for(""), "");
+        assert_eq!(session_id_for("   "), "");
+        assert_ne!(session_id_for("abc123"), session_id_for("abc124"));
+        assert!(!session_id_for("secret-conv").contains("secret"));
     }
 
     #[test]

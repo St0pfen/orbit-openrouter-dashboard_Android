@@ -299,6 +299,7 @@ struct ChatRequest {
     temperature: Option<f64>,
     #[serde(alias = "max_tokens")]
     max_completion_tokens: Option<u32>,
+    session_id: Option<String>,
 }
 
 /// POST /api/chat — streams the upstream SSE body through untouched.
@@ -313,7 +314,13 @@ async fn chat(
             return (status, Json(json!({"error": rejection.body_text()}))).into_response();
         }
     };
-    let body = chat_request_body(&req.model, &req.messages, req.temperature, req.max_completion_tokens);
+    let body = chat_request_body(
+        &req.model,
+        &req.messages,
+        req.temperature,
+        req.max_completion_tokens,
+        req.session_id.as_deref(),
+    );
     let resp = match tokio::time::timeout(
         crate::STREAM_HANDSHAKE_TIMEOUT,
         st.stream_client
