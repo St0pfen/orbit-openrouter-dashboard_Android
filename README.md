@@ -85,7 +85,7 @@ One UI (`web/`), two runtimes:
 
 | Runtime | Purpose | Build |
 |---|---|---|
-| **Android app** (Tauri v2) | On-device APK/AAB; all HTTP in Rust (`src-tauri/src/tauri_app.rs`), web UI talks over Tauri IPC | `cargo tauri android build --apk` |
+| **Android app** (Tauri v2) | On-device APK/AAB; all HTTP in Rust (`src-tauri/src/tauri_app.rs`), web UI talks over Tauri IPC | `scripts/build-android.sh` |
 | **`or-mobile`** (Axum) | Desktop preview at `http://127.0.0.1:8791` (loopback by default; LAN opt-in via `HOST`/`PREVIEW_LAN`); the server proxies the API so the key never reaches the browser | `cargo run --release` |
 
 OpenRouter responses are trimmed to the fields the UI needs (`src/openrouter.rs`,
@@ -108,23 +108,28 @@ to stdout/logs**: use your `APP_TOKEN`, or read the generated token from
 `127.0.0.1`) or `PREVIEW_LAN=1` to bind `0.0.0.0`. `uitest.html` is only served
 in debug builds. The preview speaks plain HTTP; only expose it on LAN behind a
 trusted network.
+`OPENROUTER_MANAGEMENT_KEY` is optional and enables the Activity view.
 
 ### Build the Android app
 
-Needs JDK 21, Android SDK, NDK `29.0.13846066`, the four Rust Android targets
-(`aarch64-linux-android`, `x86_64-linux-android`, `armv7-linux-androideabi`,
-`i686-linux-android`) and `cargo install tauri-cli --version '^2'`.
+Builds only the `arm64-v8a` target (not a universal APK). Needs JDK 21, Android
+SDK (build-tools for `zipalign`/`apksigner`), NDK `29.0.13846066`, the
+`aarch64-linux-android` Rust target and `cargo install tauri-cli --version '^2'`.
 
 ```sh
-export JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64
-export ANDROID_HOME=$HOME/Android/Sdk
-export NDK_HOME=$ANDROID_HOME/ndk/29.0.13846066
-export PATH=$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH
-
-cargo tauri android build --apk --target aarch64   # unsigned universal release APK
-# then zipalign + apksigner with your keystore
-cargo tauri android build --aab                    # Play bundle (needs a release keystore)
+scripts/build-android.sh
+# runs: cargo tauri android build --apk --target aarch64
+#       zipalign -p 4 <unsigned.apk> <aligned.apk>
+#       apksigner sign --ks ~/.android/debug.keystore --ks-key-alias androiddebugkey ...
+#       apksigner verify --verbose <signed.apk>
+# output: dist/orbit-0.1.0-arm64-debugsigned.apk
 ```
+
+The script defaults `JAVA_HOME` to `/usr/lib/jvm/java-21-openjdk-amd64` and
+`ANDROID_HOME` to `$HOME/Android/Sdk` (override via env) and creates the debug
+keystore with `keytool` if it is missing. For a Play Store bundle use
+`cargo tauri android build --aab` with your own release keystore outside the
+repo.
 
 Regenerate the icon set from `src-tauri/icons/source.png` (1600×1600; motif kept
 inside the central 55 % so the Android adaptive mask never clips the ring):
@@ -136,10 +141,14 @@ cargo tauri icon src-tauri/icons/source.png
 ## Tests
 
 ```sh
-node --test tests/lib.test.mjs                                         # UI logic (filters, activity aggregation, logs)
-cargo test                                                             # server crate + OpenRouter router tests
-cargo test --manifest-path src-tauri/Cargo.toml --no-default-features  # app logic without tauri/glib
+node --test tests/lib.test.mjs                                         # 82 UI logic tests (filters, activity, logs, SSE, storage)
+cargo test                                                             # 18 tests: server crate + OpenRouter router tests
+cargo test --manifest-path src-tauri/Cargo.toml --no-default-features  # 24 tests: app logic + config guards (no tauri/glib)
 ```
+
+CI runs the same three commands on every push/PR (`.github/workflows/ci.yml`).
+`npm test` is a shortcut for the Node suite (`package.json`, Node >= 18, no
+dependencies).
 
 ## Layout
 
@@ -149,7 +158,8 @@ src/          Axum preview server, OpenRouter client (openrouter.rs: trim/parse 
 src-tauri/    Tauri app crate, commands, key store, icon set, generated Android project
 tests/        lib.test.mjs (web logic), api.rs (server), src-tauri/tests
 docs/         PLAN.md (scope & decisions per version), screenshots/
-dist/         signed APK built from the current main
+scripts/      build-android.sh (build, zipalign, sign, verify arm64 debug APK)
+dist/         gitignored; signed APK built by scripts/build-android.sh
 ```
 
 ## Status
