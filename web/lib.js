@@ -1963,6 +1963,232 @@ const LockLib = {
   },
 };
 
+const EXPORT_SCHEMA = 1;
+
+const ExportLib = {
+  SCHEMA_VERSION: EXPORT_SCHEMA,
+
+  // Recursively drop credential-looking keys (API/management tokens etc.).
+  scrubSecrets(value) {
+    if (Array.isArray(value)) return value.map((v) => ExportLib.scrubSecrets(v));
+    if (!value || typeof value !== 'object') return value;
+    const out = {};
+    for (const key of Object.keys(value)) {
+      if (/(token|secret|password|passwd|passphrase|api[-_]?key|apikey|mgmt|management|authorization|cookie)/i.test(key)) continue;
+      out[key] = ExportLib.scrubSecrets(value[key]);
+    }
+    return out;
+  },
+
+  // Backup payload: chats, logs, favorites and non-secret settings. Never
+  // contains the OpenRouter API key or management key.
+  exportPayload(input) {
+    const src = input && typeof input === 'object' ? input : {};
+    const now = src.now == null ? Date.now() : Number(src.now);
+    const iso = Number.isFinite(now) ? new Date(now).toISOString() : new Date().toISOString();
+    const clone = (v, fallback) => {
+      try {
+        const s = JSON.stringify(Array.isArray(v) ? v : fallback);
+        return s === undefined ? fallback : JSON.parse(s);
+      } catch {
+        return fallback;
+      }
+    };
+    const settings = ExportLib.scrubSecrets(src.settings && typeof src.settings === 'object' ? src.settings : {});
+    return {
+      schemaVersion: EXPORT_SCHEMA,
+      exportedAt: iso,
+      app: 'orbit',
+      conversations: clone(src.convs, []),
+      logs: clone(src.logs, []),
+      favorites: clone(src.favs, []),
+      settings,
+    };
+  },
+
+  // Validate and merge an imported backup into current local state.
+  // Logs merge by id or ts (deduped), favorites union, chats either merged
+  // (newer updatedAt wins per id) or replaced.
+  importMerge(current, incoming, opts) {
+    const mode = opts && opts.mode === 'replace' ? 'replace' : 'merge';
+    if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) {
+      return { ok: false, error: 'Backup must be a JSON object.' };
+    }
+    if (incoming.schemaVersion !== EXPORT_SCHEMA) {
+      return { ok: false, error: 'Unsupported backup schema version.' };
+    }
+    if (!Array.isArray(incoming.conversations)) {
+      return { ok: false, error: 'Backup conversations must be an array.' };
+    }
+    if (!Array.isArray(incoming.logs)) {
+      return { ok: false, error: 'Backup logs must be an array.' };
+    }
+    for (let i = 0; i < incoming.conversations.length; i++) {
+      const c = incoming.conversations[i];
+      if (!c || typeof c !== 'object' || Array.isArray(c) || typeof c.id !== 'string' || !c.id.trim() || !Array.isArray(c.messages)) {
+        return { ok: false, error: 'Invalid conversation at index ' + i + '.' };
+      }
+    }
+    if (incoming.favorites != null && !Array.isArray(incoming.favorites)) {
+      return { ok: false, error: 'Backup favorites must be an array.' };
+    }
+    const clone = (v) => JSON.parse(JSON.stringify(v));
+    const cur = current && typeof current === 'object' ? current : {};
+    const curConvs = Array.isArray(cur.convs) ? cur.convs.filter((c) => c && typeof c === 'object') : [];
+    const curLogs = Array.isArray(cur.logs) ? cur.logs.filter((e) => e && typeof e === 'object') : [];
+    const curFavs = Array.isArray(cur.favs) ? cur.favs : [];
+
+    const inConvs = incoming.conversations.map((c) => clone(c));
+    let convs, chatsAdded = 0, chatsUpdated = 0;
+    if (mode === 'replace') {
+      const existingIds = new Set(curConvs.map((c) => c.id));
+      for (const c of inConvs) {
+        if (existingIds.has(c.id)) chatsUpdated++;
+        else chatsAdded++;
+      }
+      convs = inConvs;
+    } else {
+      convs = curConvs.map((c) => clone(c));
+      const index = new Map();
+      convs.forEach((c, i) => { if (c && c.id != null) index.set(String(c.id), i); });
+      for (const c of inConvs) {
+        const key = String(c.id);
+        if (index.has(key)) {
+          const pos = index.get(key);
+          const prev = convs[pos];
+          const prevTs = Number(prev && prev.updatedAt);
+          const nextTs = Number(c.updatedAt);
+          const newer = Number.isFinite(nextTs) && (!Number.isFinite(prevTs) || nextTs > prevTs);
+          if (newer) {
+            convs[pos] = c;
+            chatsUpdated++;
+          }
+        } else {
+          index.set(key, convs.length);
+          convs.push(c);
+          chatsAdded++;
+        }
+      }
+    }
+
+    const logs = curLogs.map((e) => clone(e));
+    const ids = new Set();
+    const tss = new Set();
+    for (const e of logs) {
+      if (e && typeof e.id === 'string' && e.id) ids.add(e.id);
+      if (e && e.ts != null && Number.isFinite(Number(e.ts))) tss.add(Number(e.ts));
+    }
+    let logsAdded = 0;
+    for (const raw of incoming.logs) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      const e = clone(raw);
+      const id = typeof e.id === 'string' && e.id ? e.id : null;
+      const ts = e.ts != null && Number.isFinite(Number(e.ts)) ? Number(e.ts) : null;
+      if ((id && ids.has(id)) || (ts != null && tss.has(ts))) continue;
+      logs.push(e);
+      if (id) ids.add(id);
+      if (ts != null) tss.add(ts);
+      logsAdded++;
+    }
+    logs.sort((a, b) => {
+      const ta = Number(a && a.ts), tb = Number(b && b.ts);
+      return (Number.isFinite(tb) ? tb : 0) - (Number.isFinite(ta) ? ta : 0);
+    });
+    const maxLogs = opts && Number(opts.maxLogs) > 0 ? Math.floor(Number(opts.maxLogs)) : 200;
+    if (logs.length > maxLogs) logs.length = maxLogs;
+
+    const favs = curFavs.slice();
+    for (const f of Array.isArray(incoming.favorites) ? incoming.favorites : []) {
+      if (typeof f === 'string' && favs.indexOf(f) < 0) favs.push(f);
+    }
+
+    return {
+      ok: true,
+      convs,
+      logs,
+      favs,
+      summary: { chatsAdded, chatsUpdated, chatsReplaced: mode === 'replace' ? chatsUpdated : 0, logsAdded, mode },
+    };
+  },
+
+  // Markdown transcript of one chat: title, model, messages, reasoning, cost.
+  convToMarkdown(chat) {
+    const c = chat && typeof chat === 'object' ? chat : {};
+    const msgs = Array.isArray(c.messages) ? c.messages : [];
+    const title = ChatLib.chatTitle(c);
+    let model = typeof c.model === 'string' && c.model ? c.model : '';
+    if (!model) {
+      const withModel = msgs.find((m) => m && typeof m.model === 'string' && m.model);
+      if (withModel) model = withModel.model;
+    }
+    const cost = BudgetLib.chatSpend(msgs);
+    const lines = ['# ' + title, ''];
+    lines.push('- Model: ' + (model || 'unknown'));
+    const ts = Number(c.updatedAt);
+    if (Number.isFinite(ts) && ts > 0) lines.push('- Updated: ' + new Date(ts).toISOString());
+    lines.push('- Messages: ' + msgs.length);
+    lines.push('- Cost: ' + FormatLib.money(cost, 4));
+    for (const m of msgs) {
+      if (!m || typeof m !== 'object') continue;
+      const role = String(m.role || 'message');
+      const heading = role.charAt(0).toUpperCase() + role.slice(1);
+      lines.push('', '## ' + heading, '');
+      const text = ModelLib.contentText(m.content);
+      if (text) lines.push(text);
+      if (m.reasoning) {
+        lines.push('', '### Reasoning', '', String(m.reasoning));
+      }
+    }
+    return lines.join('\n') + '\n';
+  },
+
+  // CSV with RFC 4180 quoting and spreadsheet formula-injection protection.
+  // Accepts an array of row arrays, or an array of objects with opts.columns.
+  toCsv(rows, opts) {
+    const o = opts || {};
+    const list = Array.isArray(rows) ? rows : [];
+    const escapeCell = (value) => {
+      let s;
+      if (value == null) s = '';
+      else if (typeof value === 'number' && Number.isFinite(value)) s = String(value);
+      else {
+        s = String(value);
+        if (typeof value !== 'number' && /^[=+\-@\t\r]/.test(s)) s = "'" + s;
+      }
+      if (/[",\r\n]/.test(s)) s = '"' + s.replace(/"/g, '""') + '"';
+      return s;
+    };
+    let header = null;
+    let data = list;
+    if (Array.isArray(o.columns)) {
+      header = (Array.isArray(o.headers) ? o.headers : o.columns).map(escapeCell);
+      data = list.map((row) => {
+        if (Array.isArray(row)) return row;
+        const r = row && typeof row === 'object' ? row : {};
+        return o.columns.map((k) => r[k]);
+      });
+    } else if (list.length && !Array.isArray(list[0]) && typeof list[0] === 'object') {
+      const cols = [];
+      for (const r of list) {
+        if (!r || typeof r !== 'object') continue;
+        for (const k of Object.keys(r)) if (cols.indexOf(k) < 0) cols.push(k);
+      }
+      header = cols.map(escapeCell);
+      data = list.map((row) => {
+        const r = row && typeof row === 'object' ? row : {};
+        return cols.map((k) => r[k]);
+      });
+    }
+    const lines = [];
+    if (header) lines.push(header.join(','));
+    for (const row of data) {
+      if (Array.isArray(row)) lines.push(row.map(escapeCell).join(','));
+      else if (row && typeof row === 'object') lines.push(Object.values(row).map(escapeCell).join(','));
+    }
+    return lines.join('\n');
+  },
+};
+
 globalThis.MDLib = MDLib;
 globalThis.ModelLib = ModelLib;
 globalThis.ActivityLib = ActivityLib;
@@ -1989,6 +2215,7 @@ globalThis.AudioLib = AudioLib;
 globalThis.NativeLib = NativeLib;
 globalThis.LockLib = LockLib;
 globalThis.CompareLib = CompareLib;
+globalThis.ExportLib = ExportLib;
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, A11yLib, StreamLib, RateLib, UtilLib, ChatLib, OptionsLib, RoutingLib, ImageLib, ShareLib, FormatLib, BudgetLib, FreeQuotaLib, UsageLib, EndpointLib, AudioLib, NativeLib, LockLib, CompareLib };
+  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, A11yLib, StreamLib, RateLib, UtilLib, ChatLib, OptionsLib, RoutingLib, ImageLib, ShareLib, FormatLib, BudgetLib, FreeQuotaLib, UsageLib, EndpointLib, AudioLib, NativeLib, LockLib, CompareLib, ExportLib };
 }

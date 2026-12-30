@@ -779,6 +779,18 @@ function renderChats(body) {
       save();
       fillSheet();
     };
+    const mdBtn = document.createElement('button');
+    mdBtn.type = 'button';
+    mdBtn.className = 'chat-act';
+    mdBtn.textContent = 'MD';
+    mdBtn.setAttribute('aria-label', 'Export Markdown ' + title);
+    mdBtn.onclick = (ev) => {
+      ev.stopPropagation();
+      const md = ExportLib.convToMarkdown(c);
+      const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'chat';
+      downloadFile('orbit-' + slug + '.md', md, 'text/markdown;charset=utf-8');
+      copyToClipboard(md).then((ok) => notice(ok ? 'Markdown downloaded and copied.' : 'Markdown downloaded.', null, 'info'));
+    };
     const rename = document.createElement('button');
     rename.type = 'button';
     rename.className = 'chat-act';
@@ -799,7 +811,7 @@ function renderChats(body) {
       ev.stopPropagation();
       deleteChat(c.id);
     };
-    actions.append(pin, rename, del);
+    actions.append(pin, mdBtn, rename, del);
     row.append(main, actions);
     const open = () => selectChat(c.id);
     row.onclick = open;
@@ -1357,6 +1369,34 @@ function paintActivity(body) {
   refresh.textContent = 'Refresh';
   refresh.onclick = () => { renderActivity(body, true); };
   toolbar.append(refresh);
+  const csvBtn = document.createElement('button');
+  csvBtn.className = 'chip export-csv';
+  csvBtn.textContent = 'Export CSV';
+  csvBtn.onclick = () => {
+    const agg = ActivityLib.aggregate(lastActivityRows || [], { days: activityDays, model: activityModel });
+    const rows = [];
+    for (const d of agg.days) {
+      for (const r of d.models) {
+        rows.push({
+          date: d.date,
+          model: r.model || '',
+          requests: Number(r.requests || 0),
+          prompt_tokens: Number(r.prompt_tokens || 0),
+          completion_tokens: Number(r.completion_tokens || 0),
+          reasoning_tokens: Number(r.reasoning_tokens || 0),
+          cached_tokens: Number(r.cached_tokens || 0),
+          usage_usd: Number(r.usage || 0),
+        });
+      }
+    }
+    const csv = ExportLib.toCsv(rows, {
+      columns: ['date', 'model', 'requests', 'prompt_tokens', 'completion_tokens', 'reasoning_tokens', 'cached_tokens', 'usage_usd'],
+      headers: ['Date (UTC)', 'Model', 'Requests', 'Prompt tokens', 'Completion tokens', 'Reasoning tokens', 'Cached tokens', 'Cost USD'],
+    });
+    downloadFile('orbit-activity-' + exportStamp() + '.csv', csv, 'text/csv;charset=utf-8');
+    notice('Activity CSV exported (' + rows.length + ' rows).', null, 'info');
+  };
+  toolbar.append(csvBtn);
   const modelInput = document.createElement('input');
   modelInput.type = 'search';
   modelInput.className = 'activity-model';
@@ -1476,11 +1516,120 @@ function logSection(title, text) {
   d.append(div('section-title', title), div('log-text', text || ''));
   return d;
 }
+function downloadFile(name, text, type) {
+  const blob = new Blob([text], { type: type || 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  a.rel = 'noopener';
+  a.style.display = 'none';
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+function copyToClipboard(text) {
+  if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
+    return navigator.clipboard.writeText(text).then(() => true, () => false);
+  }
+  return Promise.resolve(false);
+}
+function exportStamp() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  return d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '-' + p(d.getHours()) + p(d.getMinutes());
+}
+function backupSettings() {
+  const s = {};
+  const map = [
+    ['model', MODEL_KEY], ['websearch', WEB_KEY], ['budget', BUDGET_KEY],
+    ['budgetLevel', BUDGET_LEVEL_KEY], ['freeq', FREEQ_KEY], ['sys', SYS_KEY], ['prompts', PROMPTS_KEY],
+  ];
+  for (const [name, key] of map) {
+    const v = localStorage.getItem(key);
+    if (v != null) s[name] = v;
+  }
+  return s;
+}
+function exportBackupJson() {
+  const payload = ExportLib.exportPayload({ convs, logs, favs, settings: backupSettings() });
+  downloadFile('orbit-backup-' + exportStamp() + '.json', JSON.stringify(payload, null, 2), 'application/json');
+  notice('Backup exported — no API or management keys included.', null, 'info');
+}
+function importBackupJson() {
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = 'application/json,.json';
+  input.hidden = true;
+  input.onchange = async () => {
+    const file = input.files && input.files[0];
+    input.remove();
+    if (!file) return;
+    let payload;
+    try {
+      payload = JSON.parse(await file.text());
+    } catch {
+      notice('Import failed: file is not valid JSON.');
+      return;
+    }
+    const check = ExportLib.importMerge({ convs: [], logs: [], favs: [] }, payload, { mode: 'merge' });
+    if (!check.ok) {
+      notice('Import failed: ' + check.error);
+      return;
+    }
+    if (!chatMutable()) {
+      notice('Stop the current response before importing.');
+      return;
+    }
+    const replace = confirm(
+      'Backup contains ' + payload.conversations.length + ' chats and ' + payload.logs.length + ' logs.\n\n' +
+      'OK = replace all existing chats with the backup chats.\n' +
+      'Cancel = merge backup chats with your existing chats.'
+    );
+    const res = ExportLib.importMerge({ convs, logs, favs }, payload, { mode: replace ? 'replace' : 'merge' });
+    if (!res.ok) {
+      notice('Import failed: ' + res.error);
+      return;
+    }
+    convs = res.convs;
+    logs = res.logs;
+    favs = res.favs;
+    if (!convs.some((c) => c.id === curId)) curId = convs[0] ? convs[0].id : null;
+    save();
+    saveLogs();
+    StorageLib.write(localStorage, FAVS_KEY, JSON.stringify(favs), () => notice(QUOTA_MSG));
+    activeLog = null;
+    render();
+    if (sheet.open) fillSheet();
+    const s = res.summary;
+    notice(
+      'Imported: ' + s.chatsAdded + ' new, ' + s.chatsUpdated + ' updated chats, ' + s.logsAdded + ' logs.',
+      null,
+      'info'
+    );
+  };
+  document.body.append(input);
+  input.click();
+}
 function renderLogs(body) {
   if (activeLog) {
     renderLogDetail(body, activeLog);
     return;
   }
+  const tools = div('logs-tools');
+  const exportBtn = document.createElement('button');
+  exportBtn.type = 'button';
+  exportBtn.className = 'chip';
+  exportBtn.textContent = 'Export JSON';
+  exportBtn.onclick = exportBackupJson;
+  const importBtn = document.createElement('button');
+  importBtn.type = 'button';
+  importBtn.className = 'chip';
+  importBtn.textContent = 'Import JSON';
+  importBtn.onclick = importBackupJson;
+  tools.append(exportBtn, importBtn);
+  body.append(tools);
   if (!logs.length) {
     body.append(div('sheet-note', 'No logged chats yet.'));
     return;

@@ -6,7 +6,7 @@ import path from 'node:path';
 
 const require = createRequire(import.meta.url);
 const here = path.dirname(fileURLToPath(import.meta.url));
-const { A11yLib, ActivityLib, AudioLib, BackLib, BudgetLib, ChatLib, CompareLib, EndpointLib, FormatLib, FreeQuotaLib, ImageLib, LockLib, LogLib, MDLib, MetaLib, ModelLib, NativeLib, OptionsLib, RateLib, RoutingLib, ShareLib, SseLib, StorageLib, StreamLib, UsageLib, UtilLib } = require(path.join(here, '..', 'web', 'lib.js'));
+const { A11yLib, ActivityLib, AudioLib, BackLib, BudgetLib, ChatLib, CompareLib, EndpointLib, ExportLib, FormatLib, FreeQuotaLib, ImageLib, LockLib, LogLib, MDLib, MetaLib, ModelLib, NativeLib, OptionsLib, RateLib, RoutingLib, ShareLib, SseLib, StorageLib, StreamLib, UsageLib, UtilLib } = require(path.join(here, '..', 'web', 'lib.js'));
 
 // ---- MDLib.parse ----
 
@@ -2404,3 +2404,157 @@ test('CompareLib.secondModelOptions: sorted, skips primary and malformed rows', 
   assert.deepEqual(CompareLib.secondModelOptions(null, 'a/x'), []);
   assert.deepEqual(CompareLib.secondModelOptions([{ id: 'only' }], 'a/x'), [{ id: 'only', name: 'only' }]);
 });
+// ---- H5 export/share/backup helpers ----
+
+test('exportPayload: bundles chats, logs, favs, settings with schema version and timestamp', () => {
+  const now = Date.UTC(2026, 0, 2, 3, 4, 5);
+  const convs = [{ id: 'c1', title: 'T', pinned: true, updatedAt: 123, messages: [{ role: 'user', content: 'hi' }] }];
+  const logs = [{ id: 'g1', ts: 456, model: 'm', prompt: 'p', reply: 'r', cost: 0.01 }];
+  const payload = ExportLib.exportPayload({
+    convs, logs, favs: ['m1'], settings: { model: 'm1', budget: '5' }, now,
+  });
+  assert.equal(payload.schemaVersion, 1);
+  assert.equal(payload.exportedAt, '2026-01-02T03:04:05.000Z');
+  assert.deepEqual(payload.conversations, convs);
+  assert.deepEqual(payload.logs, logs);
+  assert.deepEqual(payload.favorites, ['m1']);
+  assert.deepEqual(payload.settings, { model: 'm1', budget: '5' });
+  assert.notEqual(payload.conversations, convs);
+  assert.notEqual(payload.conversations[0], convs[0]);
+});
+
+test('exportPayload: never includes api or management key material', () => {
+  const payload = ExportLib.exportPayload({
+    convs: [],
+    logs: [],
+    favs: [],
+    settings: {
+      model: 'm1',
+      token: 'secret-token',
+      apiKey: 'sk-or-secret',
+      mgmtKey: 'mgmt-secret',
+      nested: { openrouterApiKey: 'nested-secret', ok: 1 },
+      profile: { name: 'p', secret: 's3' },
+    },
+    now: 0,
+  });
+  assert.deepEqual(payload.settings, { model: 'm1', nested: { ok: 1 }, profile: { name: 'p' } });
+  const text = JSON.stringify(payload);
+  assert.ok(!/secret-token|sk-or-secret|mgmt-secret|nested-secret/.test(text));
+});
+
+test('importMerge: rejects malformed payloads with a message', () => {
+  assert.equal(ExportLib.importMerge({ convs: [], logs: [], favs: [] }, null).ok, false);
+  assert.equal(ExportLib.importMerge({ convs: [], logs: [], favs: [] }, []).ok, false);
+  assert.equal(ExportLib.importMerge({ convs: [], logs: [], favs: [] }, { schemaVersion: 2, conversations: [], logs: [] }).ok, false);
+  assert.equal(ExportLib.importMerge({ convs: [], logs: [], favs: [] }, { schemaVersion: 1, conversations: {}, logs: [] }).ok, false);
+  assert.equal(ExportLib.importMerge({ convs: [], logs: [], favs: [] }, { schemaVersion: 1, conversations: [{ id: 'x' }], logs: [] }).ok, false);
+  const bad = ExportLib.importMerge({ convs: [], logs: [], favs: [] }, { schemaVersion: 1, conversations: 'no', logs: [] });
+  assert.equal(bad.ok, false);
+  assert.ok(typeof bad.error === 'string' && bad.error.length > 0);
+});
+
+test('importMerge: merges logs by id/ts without duplicates and unions favorites', () => {
+  const current = {
+    convs: [{ id: 'c1', title: 'old', updatedAt: 10, messages: [] }],
+    logs: [
+      { id: 'g1', ts: 100, model: 'm', prompt: 'a' },
+      { ts: 90, model: 'm', prompt: 'no-id' },
+    ],
+    favs: ['m1'],
+  };
+  const incoming = {
+    schemaVersion: 1,
+    conversations: [
+      { id: 'c1', title: 'new', updatedAt: 20, messages: [{ role: 'user', content: 'x' }] },
+      { id: 'c2', title: 'second', updatedAt: 30, messages: [] },
+    ],
+    logs: [
+      { id: 'g1', ts: 999, model: 'm', prompt: 'dup-id' },
+      { ts: 90, model: 'm', prompt: 'dup-ts' },
+      { id: 'g2', ts: 200, model: 'm', prompt: 'fresh' },
+      { ts: 150, model: 'm', prompt: 'fresh-no-id' },
+    ],
+    favorites: ['m1', 'm2'],
+  };
+  const res = ExportLib.importMerge(current, incoming, { mode: 'merge' });
+  assert.equal(res.ok, true);
+  assert.equal(res.convs.find((c) => c.id === 'c1').title, 'new');
+  assert.ok(res.convs.some((c) => c.id === 'c2'));
+  assert.equal(res.logs.length, 4);
+  assert.deepEqual(res.logs.map((l) => l.prompt), ['fresh', 'fresh-no-id', 'a', 'no-id']);
+  assert.deepEqual(res.favs, ['m1', 'm2']);
+  assert.equal(res.summary.logsAdded, 2);
+  assert.equal(res.summary.chatsAdded, 1);
+  assert.equal(res.summary.chatsUpdated, 1);
+});
+
+test('importMerge: merge keeps existing chat when incoming is not newer', () => {
+  const current = { convs: [{ id: 'c1', title: 'keep', updatedAt: 20, messages: [] }], logs: [], favs: [] };
+  const incoming = { schemaVersion: 1, conversations: [{ id: 'c1', title: 'older', updatedAt: 10, messages: [] }], logs: [] };
+  const res = ExportLib.importMerge(current, incoming, { mode: 'merge' });
+  assert.equal(res.convs.length, 1);
+  assert.equal(res.convs[0].title, 'keep');
+});
+
+test('importMerge: replace mode swaps chats and still merges logs', () => {
+  const current = { convs: [{ id: 'old', title: 'old', updatedAt: 1, messages: [] }], logs: [{ id: 'g1', ts: 10 }], favs: ['m1'] };
+  const incoming = { schemaVersion: 1, conversations: [{ id: 'n1', title: 'n', updatedAt: 5, messages: [] }], logs: [{ id: 'g2', ts: 20 }], favorites: ['m2'] };
+  const res = ExportLib.importMerge(current, incoming, { mode: 'replace' });
+  assert.equal(res.ok, true);
+  assert.deepEqual(res.convs.map((c) => c.id), ['n1']);
+  assert.deepEqual(res.logs.map((l) => l.id), ['g2', 'g1']);
+  assert.deepEqual(res.favs, ['m1', 'm2']);
+});
+
+test('convToMarkdown: includes title, model, messages, reasoning and cost', () => {
+  const chat = {
+    id: 'c1', title: 'My chat', updatedAt: 1700000000000,
+    messages: [
+      { role: 'user', content: 'Hello' },
+      { role: 'assistant', content: 'Hi there', reasoning: 'thinking', model: 'm/one', usage: { cost: 0.0125, total_tokens: 10 } },
+      { role: 'assistant', content: [{ type: 'text', text: 'multi' }], model: 'm/one' },
+    ],
+  };
+  const md = ExportLib.convToMarkdown(chat);
+  assert.match(md, /^# My chat/);
+  assert.match(md, /Model: m\/one/);
+  assert.match(md, /Hello/);
+  assert.match(md, /Hi there/);
+  assert.match(md, /thinking/);
+  assert.match(md, /multi/);
+  assert.match(md, /\$0\.0125/);
+  assert.ok(md.indexOf('User') < md.indexOf('Hi there'));
+});
+
+test('convToMarkdown: uses derived title and handles missing model/cost', () => {
+  const md = ExportLib.convToMarkdown({ messages: [{ role: 'user', content: 'first question' }] });
+  assert.match(md, /^# first question/);
+  assert.match(md, /\$0\.0000/);
+  assert.ok(!/undefined|null/.test(md));
+});
+
+test('toCsv: escapes quotes, commas and newlines per RFC 4180', () => {
+  const csv = ExportLib.toCsv([
+    ['date', 'model', 'note'],
+    ['2026-01-01', 'a,b', 'line1\nline2'],
+    ['2026-01-02', 'say "hi"', 'ok'],
+  ]);
+  assert.equal(csv, 'date,model,note\n2026-01-01,"a,b","line1\nline2"\n2026-01-02,"say ""hi""",ok');
+});
+
+test('toCsv: neutralizes formula injection in string cells but not numbers', () => {
+  const csv = ExportLib.toCsv([
+    ['=SUM(A1)', '+1', '-1', '@cmd', '\tx', '\rx', 5, -2],
+  ]);
+  assert.equal(csv, "'=SUM(A1),'+1,'-1,'@cmd,'\tx,\"'\rx\",5,-2");
+});
+
+test('toCsv: supports object rows with explicit columns and headers', () => {
+  const csv = ExportLib.toCsv(
+    [{ date: '2026-01-01', model: '=evil', usage: 0.25, requests: 2 }],
+    { columns: ['date', 'model', 'usage', 'requests'], headers: ['Date', 'Model', 'Cost USD', 'Requests'] }
+  );
+  assert.equal(csv, "Date,Model,Cost USD,Requests\n2026-01-01,'=evil,0.25,2");
+});
+
