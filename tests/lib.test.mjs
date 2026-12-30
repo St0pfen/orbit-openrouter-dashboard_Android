@@ -6,7 +6,7 @@ import path from 'node:path';
 
 const require = createRequire(import.meta.url);
 const here = path.dirname(fileURLToPath(import.meta.url));
-const { MDLib, ModelLib, ActivityLib, LogLib } = require(path.join(here, '..', 'web', 'lib.js'));
+const { MDLib, ModelLib, ActivityLib, LogLib, BackLib } = require(path.join(here, '..', 'web', 'lib.js'));
 
 // ---- MDLib.parse ----
 
@@ -337,4 +337,32 @@ test('totals: counts entries and sums tokens and cost, ignoring null fields', ()
 test('totals: empty input yields zeros', () => {
   assert.deepEqual(LogLib.totals([]), { count: 0, tokens: 0, cost: 0 });
   assert.deepEqual(LogLib.totals(null), { count: 0, tokens: 0, cost: 0 });
+});
+
+// ---- BackLib.route ----
+
+test('back: nothing open lets the system handle back', () => {
+  assert.equal(BackLib.route({}), 'default');
+  assert.equal(BackLib.route(null), 'default');
+  assert.equal(BackLib.route({ sheetOpen: false, streaming: false, tokenOpen: false }), 'default');
+});
+
+test('back: open sheet closes before anything else', () => {
+  assert.equal(BackLib.route({ sheetOpen: true, streaming: true, tokenOpen: true, tokenDismissable: true }), 'close-sheet');
+});
+
+test('back: open log detail inside sheet returns to log list', () => {
+  assert.equal(BackLib.route({ sheetOpen: true, logDetail: true }), 'log-list');
+});
+
+test('back: dismissable token screen hides instead of exiting', () => {
+  assert.equal(BackLib.route({ tokenOpen: true, tokenDismissable: true }), 'hide-token');
+});
+
+test('back: mandatory token screen at startup keeps default exit', () => {
+  assert.equal(BackLib.route({ tokenOpen: true, tokenDismissable: false }), 'default');
+});
+
+test('back: running stream stops instead of killing the app', () => {
+  assert.equal(BackLib.route({ streaming: true }), 'stop-stream');
 });

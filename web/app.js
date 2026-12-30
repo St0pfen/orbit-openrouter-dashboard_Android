@@ -10,6 +10,7 @@ let pendingImages = [];
 let modelFilter = 'all', modelSort = 'name';
 let curId = localStorage.getItem(CUR_KEY), model = localStorage.getItem(MODEL_KEY) || '';
 let abort = null, streaming = false, afterToken = null, sheetMode = '';
+let keyStored = !!token, backGuard = false, ignorePop = false;
 let streamSeq = 0, activeStream = 0, cancelStream = null, activeLog = null;
 let activityDays = 30, activityModel = '', lastActivityRows = null, activityFetchedAt = null;
 const TAURI = !!(window.__TAURI__ && window.__TAURI__.core);
@@ -137,6 +138,7 @@ function showToken(retry) {
   $('#tokenScreen').hidden = false;
   $('#tokenInput').value = '';
   $('#tokenInput').focus();
+  syncBackGuard();
 }
 $('#tokenForm').addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -149,10 +151,12 @@ $('#tokenForm').addEventListener('submit', async (e) => {
     token = t;
     localStorage.setItem(TOKEN_KEY, t);
   }
+  keyStored = true;
   $('#tokenScreen').hidden = true;
   $('#tokenInput').value = '';
   const retry = afterToken;
   afterToken = null;
+  syncBackGuard();
   if (retry) retry();
 });
 
@@ -186,6 +190,7 @@ function openSheet(title, mode) {
   if (mode === 'activity') lastActivityRows = null;
   fillSheet();
   if (!sheet.open) sheet.showModal();
+  syncBackGuard();
 }
 function fillSheet() {
   const body = $('#sheetBody');
@@ -648,6 +653,69 @@ function newChat() {
 }
 $('#sheetClose').onclick = () => sheet.close();
 sheet.addEventListener('click', (e) => { if (e.target === sheet) sheet.close(); });
+sheet.addEventListener('close', () => { activeLog = null; syncBackGuard(); });
+
+// ---- hardware back routing ----
+function backState() {
+  return {
+    sheetOpen: sheet.open,
+    logDetail: !!activeLog,
+    streaming,
+    tokenOpen: !$('#tokenScreen').hidden,
+    tokenDismissable: keyStored,
+  };
+}
+function backAction() { return BackLib.route(backState()); }
+function hasBackTarget() { return backAction() !== 'default'; }
+function syncBackGuard() {
+  if (hasBackTarget()) {
+    if (!backGuard) {
+      backGuard = true;
+      history.pushState({ sheet: sheet.open, orbitBack: true }, '');
+    }
+  } else if (backGuard) {
+    backGuard = false;
+    ignorePop = true;
+    history.back();
+  }
+}
+function hideToken() {
+  $('#tokenScreen').hidden = true;
+  $('#tokenInput').value = '';
+  afterToken = null;
+}
+function stopStream() {
+  if (!streaming) return;
+  if (cancelStream) cancelStream();
+  if (TAURI) invoke('cancel_chat', { streamId: activeStream }).catch(() => {});
+  else if (abort) abort.abort();
+}
+function applyBackAction(action) {
+  if (action === 'log-list') { activeLog = null; fillSheet(); }
+  else if (action === 'close-sheet') { activeLog = null; sheet.close(); }
+  else if (action === 'hide-token') hideToken();
+  else if (action === 'stop-stream') stopStream();
+}
+function handleBackPress() {
+  const action = backAction();
+  if (action === 'default') return false;
+  applyBackAction(action);
+  if (action !== 'stop-stream') syncBackGuard();
+  return true;
+}
+window.addEventListener('popstate', () => {
+  if (ignorePop) { ignorePop = false; return; }
+  backGuard = false;
+  const action = backAction();
+  if (action !== 'default') applyBackAction(action);
+  if (action !== 'stop-stream') syncBackGuard();
+});
+if (TAURI && window.__TAURI__.app && window.__TAURI__.app.onBackButtonPress) {
+  window.__TAURI__.app.onBackButtonPress(() => {
+    if (handleBackPress()) return;
+    if (window.__TAURI__.app.exit) window.__TAURI__.app.exit(0).catch(() => {});
+  }).catch(() => {});
+}
 $('#search').addEventListener('input', fillSheet);
 $('#modelBtn').onclick = () => openSheet('Models', 'models');
 $('#chatsBtn').onclick = () => openSheet('Chats', 'chats');
@@ -733,6 +801,7 @@ function setStreaming(on) {
   streaming = on;
   sendBtn.textContent = on ? 'Stop' : 'Send';
   sendBtn.classList.toggle('stop', on);
+  syncBackGuard();
 }
 async function send() {
   if (streaming) return;
@@ -859,9 +928,7 @@ function autoGrow() {
 }
 sendBtn.onclick = () => {
   if (!streaming) return send();
-  if (cancelStream) cancelStream();
-  if (TAURI) invoke('cancel_chat', { streamId: activeStream });
-  else if (abort) abort.abort();
+  stopStream();
 };
 input.addEventListener('input', autoGrow);
 input.addEventListener('keydown', (e) => {
@@ -876,5 +943,7 @@ render();
 setModelLabel();
 applyMode();
 if (TAURI) {
-  invoke('has_key').then((has) => { if (has) loadMeta(); else showToken(loadMeta); }, () => showToken(loadMeta));
+  invoke('has_key').then((has) => {
+    if (has) { keyStored = true; loadMeta(); } else showToken(loadMeta);
+  }, () => showToken(loadMeta));
 } else if (token) loadMeta(); else showToken(loadMeta);
