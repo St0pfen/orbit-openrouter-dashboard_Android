@@ -756,3 +756,43 @@ dialog::backdrop {
     backdrop-filter: none;
   }
 }
+
+/* ---- chat options sheet ---- */
+.opt-row { padding: 4px 8px; }
+.opt-input {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 44px;
+  padding: 9px 12px;
+  border: 1px solid var(--control-border);
+  border-radius: 10px;
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
+  font-size: 16px;
+}
+.opt-actions { display: flex; flex-wrap: wrap; gap: 8px; padding: 8px 10px; }
+.opt-form { display: flex; flex-direction: column; gap: 8px; padding: 8px 10px; }
+.opt-form textarea {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid var(--control-border);
+  border-radius: 10px;
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
+  font-size: 15px;
+  padding: 9px 12px;
+}
+.opt-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 8px;
+  padding: 4px 10px 8px;
+}
+.opt-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.opt-label { font-size: 12px; color: var(--muted); }
+.opt-search { width: calc(100% - 16px); margin: 2px 8px 8px; }
+.snippet-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; cursor: pointer; }
+.snippet-body { flex: 1; min-width: 0; }
+.snippet-preview { white-space: pre-wrap; overflow-wrap: anywhere; }

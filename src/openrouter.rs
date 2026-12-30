@@ -183,25 +183,41 @@ pub fn parse_event(line: &str) -> Vec<SseEvent> {
     vec![SseEvent::Delta { content, reasoning, id }]
 }
 
+/// Optional per-chat parameters; `None` fields are left out of the body.
+#[derive(Debug, Clone, Default)]
+pub struct ChatOptions {
+    pub temperature: Option<f64>,
+    pub max_completion_tokens: Option<u32>,
+    pub top_p: Option<f64>,
+    pub seed: Option<i64>,
+    pub reasoning_effort: Option<String>,
+}
+
 /// Build the upstream /chat/completions request body for a streaming chat.
 /// Always asks for usage in the final SSE chunk.
-pub fn chat_request_body(
-    model: &str,
-    messages: &[Value],
-    temperature: Option<f64>,
-    max_completion_tokens: Option<u32>,
-) -> Value {
+pub fn chat_request_body(model: &str, messages: &[Value], opts: &ChatOptions) -> Value {
     let mut body = json!({
         "model": model,
         "messages": messages,
         "stream": true,
         "stream_options": {"include_usage": true},
     });
-    if let Some(t) = temperature {
+    if let Some(t) = opts.temperature {
         body["temperature"] = json!(t);
     }
-    if let Some(m) = max_completion_tokens {
+    if let Some(m) = opts.max_completion_tokens {
         body["max_completion_tokens"] = json!(m);
+    }
+    if let Some(p) = opts.top_p {
+        body["top_p"] = json!(p);
+    }
+    if let Some(s) = opts.seed {
+        body["seed"] = json!(s);
+    }
+    if let Some(e) = opts.reasoning_effort.as_deref() {
+        if matches!(e, "low" | "medium" | "high") {
+            body["reasoning"] = json!({"effort": e});
+        }
     }
     body
 }
@@ -400,7 +416,7 @@ mod tests {
     #[test]
     fn chat_body_requests_stream_usage() {
         let msgs = vec![json!({"role": "user", "content": "hi"})];
-        let body = chat_request_body("m/one", &msgs, None, None);
+        let body = chat_request_body("m/one", &msgs, &ChatOptions::default());
         assert_eq!(
             body,
             json!({
@@ -410,10 +426,34 @@ mod tests {
                 "stream_options": {"include_usage": true}
             })
         );
-        let opts = chat_request_body("m/one", &msgs, Some(0.5), Some(64));
+        let opts = chat_request_body(
+            "m/one",
+            &msgs,
+            &ChatOptions {
+                temperature: Some(0.5),
+                max_completion_tokens: Some(64),
+                top_p: Some(0.9),
+                seed: Some(7),
+                reasoning_effort: Some("high".to_string()),
+            },
+        );
         assert_eq!(opts["temperature"], json!(0.5));
         assert_eq!(opts["max_completion_tokens"], json!(64));
+        assert_eq!(opts["top_p"], json!(0.9));
+        assert_eq!(opts["seed"], json!(7));
+        assert_eq!(opts["reasoning"], json!({"effort": "high"}));
         assert_eq!(opts["stream_options"]["include_usage"], json!(true));
+    }
+
+    #[test]
+    fn chat_body_ignores_unknown_reasoning_effort() {
+        let msgs = vec![json!({"role": "user", "content": "hi"})];
+        let body = chat_request_body(
+            "m/one",
+            &msgs,
+            &ChatOptions { reasoning_effort: Some("extreme".to_string()), ..ChatOptions::default() },
+        );
+        assert!(body.get("reasoning").is_none());
     }
 
     #[test]

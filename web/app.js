@@ -1,9 +1,26 @@
 const $ = (s) => document.querySelector(s);
 const TOKEN_KEY = 'orm.token', CONV_KEY = 'orm.convs', CUR_KEY = 'orm.cur', MODEL_KEY = 'orm.model', LOG_KEY = 'orm.logs', FAVS_KEY = 'orm.favs';
+const SYS_KEY = 'orm.sys', PROMPTS_KEY = 'orm.prompts';
+// Built-in parameter presets applied to the current chat's c.params.
+const PARAM_PRESETS = [
+  { name: 'Reset', params: null },
+  { name: 'Precise', params: { temperature: '0.2', top_p: '0.9' } },
+  { name: 'Creative', params: { temperature: '1', top_p: '0.95' } },
+  { name: 'Deep reasoning', params: { reasoning_effort: 'high' } },
+];
+const PARAM_FIELDS = [
+  { key: 'temperature', label: 'Temperature', type: 'number', min: '0', max: '2', step: '0.1', placeholder: 'default' },
+  { key: 'top_p', label: 'Top P', type: 'number', min: '0', max: '1', step: '0.05', placeholder: 'default' },
+  { key: 'max_completion_tokens', label: 'Max completion tokens', type: 'number', min: '1', step: '1', placeholder: 'default' },
+  { key: 'seed', label: 'Seed', type: 'number', step: '1', placeholder: 'random' },
+];
 let token = localStorage.getItem(TOKEN_KEY) || '', models = [];
 let convs = StorageLib.safeParseArray(localStorage.getItem(CONV_KEY));
 let logs = StorageLib.safeParseArray(localStorage.getItem(LOG_KEY));
 let favs = StorageLib.safeParseArray(localStorage.getItem(FAVS_KEY));
+let sysProfiles = StorageLib.safeParseArray(localStorage.getItem(SYS_KEY));
+let snippets = StorageLib.safeParseArray(localStorage.getItem(PROMPTS_KEY));
+let editingSysId = null, snippetQuery = '', snippetDraft = null;
 let pendingImages = [], pendingGen = 0, imageInflight = 0;
 let modelFilter = 'all', modelSort = 'name';
 let curId = localStorage.getItem(CUR_KEY), model = localStorage.getItem(MODEL_KEY) || '';
@@ -376,6 +393,7 @@ function openSheet(title, mode) {
   search.setAttribute('aria-label', mode === 'logs' ? 'Search logs' : 'Search models');
   search.value = '';
   debouncedSearch.cancel();
+  if (mode === 'options') { editingSysId = null; snippetDraft = null; snippetQuery = ''; }
   fillSheet();
   if (!sheet.open) sheet.showModal();
   const titleEl = $('#sheetTitle');
@@ -487,6 +505,8 @@ function fillSheet() {
     renderActivity(body);
   } else if (sheetMode === 'logs') {
     renderLogs(body);
+  } else if (sheetMode === 'options') {
+    renderOptions(body);
   } else {
     for (const [title, mode] of [['Credits', 'credits'], ['Activity', 'activity'], ['Logs', 'logs']]) {
       const b = document.createElement('button');
@@ -500,6 +520,11 @@ function fillSheet() {
     n.textContent = '+ New chat';
     n.onclick = newChat;
     body.append(n);
+    const opt = document.createElement('button');
+    opt.className = 'row';
+    opt.textContent = 'Chat options';
+    opt.onclick = () => openSheet('Chat options', 'options');
+    body.append(opt);
     if (TAURI) {
       const k = document.createElement('button');
       k.className = 'row';
@@ -943,6 +968,301 @@ async function renderLogDetail(body, e) {
   }
 }
 
+// ---- chat options: system prompt profiles, parameters, prompt snippets ----
+function newId() {
+  return Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+}
+function saveSysProfiles() {
+  StorageLib.write(localStorage, SYS_KEY, JSON.stringify(sysProfiles), () => notice(QUOTA_MSG));
+}
+function saveSnippets() {
+  StorageLib.write(localStorage, PROMPTS_KEY, JSON.stringify(snippets), () => notice(QUOTA_MSG));
+}
+function sysProfileForChat(c) {
+  if (!c || !c.sys) return null;
+  return sysProfiles.find((p) => p.id === c.sys) || null;
+}
+// Insert a snippet at the composer cursor; select the first placeholder name.
+function insertSnippet(text) {
+  const v = input.value;
+  const cursor = typeof input.selectionStart === 'number' ? input.selectionStart : v.length;
+  const res = OptionsLib.insertSnippet(v, cursor, text);
+  input.value = res.text;
+  autoGrow();
+  if (sheet.open) sheet.close();
+  input.focus();
+  input.setSelectionRange(res.start, res.end);
+}
+
+function renderOptions(body) {
+  const c = cur();
+  // --- System prompt profiles ---
+  body.append(div('section-title', 'System prompt'));
+  const sel = document.createElement('select');
+  sel.className = 'opt-input';
+  sel.setAttribute('aria-label', 'System prompt profile');
+  const none = document.createElement('option');
+  none.value = '';
+  none.textContent = 'None';
+  sel.append(none);
+  for (const p of sysProfiles) {
+    const o = document.createElement('option');
+    o.value = p.id;
+    o.textContent = p.name || 'Untitled';
+    sel.append(o);
+  }
+  const curProfile = sysProfileForChat(c);
+  sel.value = curProfile ? curProfile.id : '';
+  sel.onchange = () => {
+    if (!chatMutable()) { sel.value = curProfile ? curProfile.id : ''; return; }
+    if (sel.value) c.sys = sel.value; else delete c.sys;
+    save();
+    fillSheet();
+  };
+  const sysRow = div('opt-row');
+  sysRow.append(sel);
+  body.append(sysRow);
+
+  const actions = div('opt-actions');
+  const addProfile = document.createElement('button');
+  addProfile.type = 'button';
+  addProfile.className = 'chip';
+  addProfile.textContent = '+ New profile';
+  addProfile.onclick = () => { editingSysId = ''; fillSheet(); };
+  actions.append(addProfile);
+  if (curProfile) {
+    const edit = document.createElement('button');
+    edit.type = 'button';
+    edit.className = 'chip';
+    edit.textContent = 'Edit';
+    edit.onclick = () => { editingSysId = curProfile.id; fillSheet(); };
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'chip';
+    del.textContent = 'Delete';
+    del.onclick = () => {
+      if (!chatMutable()) return;
+      sysProfiles = sysProfiles.filter((p) => p.id !== curProfile.id);
+      for (const conv of convs) if (conv.sys === curProfile.id) delete conv.sys;
+      if (editingSysId === curProfile.id) editingSysId = null;
+      saveSysProfiles();
+      save();
+      fillSheet();
+    };
+    actions.append(edit, del);
+  }
+  body.append(actions);
+  if (!sysProfiles.length) {
+    body.append(div('sheet-note', 'No system profiles yet. Create one to prepend a system message to this chat.'));
+  }
+
+  if (editingSysId !== null) {
+    const editing = editingSysId ? sysProfiles.find((p) => p.id === editingSysId) : null;
+    const form = document.createElement('form');
+    form.className = 'opt-form';
+    const nameIn = document.createElement('input');
+    nameIn.type = 'text';
+    nameIn.placeholder = 'Profile name';
+    nameIn.setAttribute('aria-label', 'Profile name');
+    nameIn.autocomplete = 'off';
+    nameIn.value = editing ? editing.name || '' : '';
+    const contentIn = document.createElement('textarea');
+    contentIn.rows = 4;
+    contentIn.placeholder = 'System prompt…';
+    contentIn.setAttribute('aria-label', 'System prompt text');
+    contentIn.value = editing ? editing.content || '' : '';
+    const btns = div('opt-actions');
+    const saveBtn = document.createElement('button');
+    saveBtn.type = 'submit';
+    saveBtn.className = 'chip';
+    saveBtn.textContent = 'Save profile';
+    const cancel = document.createElement('button');
+    cancel.type = 'button';
+    cancel.className = 'chip';
+    cancel.textContent = 'Cancel';
+    cancel.onclick = () => { editingSysId = null; fillSheet(); };
+    btns.append(saveBtn, cancel);
+    form.append(nameIn, contentIn, btns);
+    form.onsubmit = (e) => {
+      e.preventDefault();
+      const content = contentIn.value;
+      const name = nameIn.value.trim() || content.trim().split('\n')[0].slice(0, 40) || 'Untitled';
+      if (editing) {
+        editing.name = name;
+        editing.content = content;
+      } else {
+        const p = { id: newId(), name, content };
+        sysProfiles.unshift(p);
+        if (chatMutable()) { c.sys = p.id; save(); }
+      }
+      editingSysId = null;
+      saveSysProfiles();
+      fillSheet();
+    };
+    body.append(form);
+  }
+
+  // --- Per-chat parameters ---
+  body.append(div('section-title', 'Parameters (this chat)'));
+  const presets = div('opt-actions');
+  for (const preset of PARAM_PRESETS) {
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = 'chip';
+    chip.textContent = preset.name;
+    chip.onclick = () => {
+      if (!chatMutable()) return;
+      if (!preset.params) delete c.params;
+      else c.params = { ...(c.params || {}), ...preset.params };
+      save();
+      fillSheet();
+    };
+    presets.append(chip);
+  }
+  body.append(presets);
+  const params = c.params || {};
+  const grid = div('opt-grid');
+  for (const f of PARAM_FIELDS) {
+    const wrap = document.createElement('label');
+    wrap.className = 'opt-field';
+    wrap.append(div('opt-label', f.label));
+    const inp = document.createElement('input');
+    inp.type = f.type;
+    inp.className = 'opt-input';
+    if (f.min) inp.min = f.min;
+    if (f.max) inp.max = f.max;
+    if (f.step) inp.step = f.step;
+    inp.placeholder = f.placeholder;
+    inp.inputMode = 'decimal';
+    inp.autocomplete = 'off';
+    inp.setAttribute('aria-label', f.label);
+    inp.value = params[f.key] == null ? '' : String(params[f.key]);
+    inp.oninput = () => {
+      if (!chatMutable()) { inp.value = params[f.key] == null ? '' : String(params[f.key]); return; }
+      c.params = c.params || {};
+      if (inp.value.trim() === '') delete c.params[f.key];
+      else c.params[f.key] = inp.value.trim();
+      if (!Object.keys(c.params).length) delete c.params;
+      debouncedSave();
+    };
+    wrap.append(inp);
+    grid.append(wrap);
+  }
+  const effortWrap = document.createElement('label');
+  effortWrap.className = 'opt-field';
+  effortWrap.append(div('opt-label', 'Reasoning effort'));
+  const effort = document.createElement('select');
+  effort.className = 'opt-input';
+  effort.setAttribute('aria-label', 'Reasoning effort');
+  for (const val of ['', ...OptionsLib.REASONING_EFFORTS]) {
+    const o = document.createElement('option');
+    o.value = val;
+    o.textContent = val ? val[0].toUpperCase() + val.slice(1) : 'Default';
+    effort.append(o);
+  }
+  effort.value = params.reasoning_effort || '';
+  effort.onchange = () => {
+    if (!chatMutable()) { effort.value = params.reasoning_effort || ''; return; }
+    c.params = c.params || {};
+    if (effort.value) c.params.reasoning_effort = effort.value;
+    else delete c.params.reasoning_effort;
+    if (!Object.keys(c.params).length) delete c.params;
+    save();
+  };
+  effortWrap.append(effort);
+  grid.append(effortWrap);
+  body.append(grid);
+
+  // --- Prompt snippets ---
+  body.append(div('section-title', 'Prompt snippets'));
+  const q = document.createElement('input');
+  q.type = 'search';
+  q.className = 'opt-input opt-search';
+  q.placeholder = 'Search snippets…';
+  q.setAttribute('aria-label', 'Search snippets');
+  q.autocomplete = 'off';
+  q.value = snippetQuery;
+  const list = div('snippet-list');
+  const paintList = () => {
+    list.innerHTML = '';
+    const items = OptionsLib.filterSnippets(snippets, snippetQuery);
+    if (!items.length) {
+      list.append(div('sheet-note', snippets.length ? 'No matching snippets.' : 'No snippets saved yet.'));
+      return;
+    }
+    for (const s of items) {
+      const row = document.createElement('div');
+      row.className = 'row snippet-row';
+      row.setAttribute('role', 'button');
+      row.tabIndex = 0;
+      const info = div('snippet-body');
+      info.append(div('name', s.title || 'Untitled'), div('row-sub', String(s.text || '').slice(0, 80)));
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'log-del';
+      del.textContent = '✕';
+      del.setAttribute('aria-label', 'Delete snippet');
+      del.onclick = (ev) => {
+        ev.stopPropagation();
+        snippets = snippets.filter((x) => x.id !== s.id);
+        saveSnippets();
+        fillSheet();
+      };
+      row.append(info, del);
+      const insert = () => insertSnippet(s.text || '');
+      row.onclick = insert;
+      activateOnKey(row, insert);
+      list.append(row);
+    }
+  };
+  q.addEventListener('input', () => { snippetQuery = q.value; paintList(); });
+  body.append(q);
+  const saveCurrent = document.createElement('button');
+  saveCurrent.type = 'button';
+  saveCurrent.className = 'row';
+  saveCurrent.textContent = 'Save current message as snippet';
+  saveCurrent.onclick = () => {
+    const text = input.value.trim();
+    if (!text) { notice('Type a message first.'); return; }
+    snippetDraft = { title: text.split('\n')[0].slice(0, 40), text: input.value };
+    fillSheet();
+  };
+  body.append(saveCurrent);
+  if (snippetDraft) {
+    const form = document.createElement('form');
+    form.className = 'opt-form';
+    const titleIn = document.createElement('input');
+    titleIn.type = 'text';
+    titleIn.placeholder = 'Snippet title';
+    titleIn.setAttribute('aria-label', 'Snippet title');
+    titleIn.autocomplete = 'off';
+    titleIn.value = snippetDraft.title;
+    const preview = div('row-sub snippet-preview', snippetDraft.text.slice(0, 160));
+    const btns = div('opt-actions');
+    const saveBtn = document.createElement('button');
+    saveBtn.type = 'submit';
+    saveBtn.className = 'chip';
+    saveBtn.textContent = 'Save snippet';
+    const cancel = document.createElement('button');
+    cancel.type = 'button';
+    cancel.className = 'chip';
+    cancel.textContent = 'Cancel';
+    cancel.onclick = () => { snippetDraft = null; fillSheet(); };
+    btns.append(saveBtn, cancel);
+    form.append(titleIn, preview, btns);
+    form.onsubmit = (e) => {
+      e.preventDefault();
+      snippets.unshift({ id: newId(), title: titleIn.value.trim() || snippetDraft.title || 'Untitled', text: snippetDraft.text });
+      snippetDraft = null;
+      saveSnippets();
+      fillSheet();
+    };
+    body.append(form);
+  }
+  body.append(list);
+  paintList();
+}
+
 function newChat() {
   if (!chatMutable()) return;
   const c = { id: Date.now().toString(36), messages: [] };
@@ -1030,6 +1350,7 @@ if (TAURI && window.__TAURI__.app && window.__TAURI__.app.onBackButtonPress) {
   }).catch(() => {});
 }
 const debouncedSearch = UtilLib.debounce(fillSheet, 120);
+const debouncedSave = UtilLib.debounce(save, 300);
 $('#search').addEventListener('input', debouncedSearch);
 $('#modelBtn').onclick = () => {
   if (meta.modelsStatus === 'error') loadMeta();
@@ -1186,6 +1507,9 @@ async function send() {
   const payload = c.messages
     .filter((m) => m.role !== 'error')
     .map((m) => ({ role: m.role, content: m.content }));
+  const sysMsg = OptionsLib.buildSystemMessage((sysProfileForChat(c) || {}).content);
+  if (sysMsg) payload.unshift(sysMsg);
+  const params = OptionsLib.filterParams(c.params);
   const msg = { role: 'assistant', content: '', reasoning: '', model: reqModel, streaming: true };
   c.messages.push(msg);
   const node = bubbleEl(msg);
@@ -1213,13 +1537,20 @@ async function send() {
         }
         else if (ev.type === 'error') streamErr = streamErr || new Error(ev.message || 'stream error');
       };
-      await invoke('chat', { model: reqModel, messages: payload, streamId: activeStream, onEvent: ch });
+      await invoke('chat', {
+        model: reqModel,
+        messages: payload,
+        streamId: activeStream,
+        onEvent: ch,
+        ...OptionsLib.tauriArgs(params),
+      });
       if (streamErr) throw streamErr;
     } else {
       const res = await fetch('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...hdr() },
         body: JSON.stringify({
+          ...params,
           model: reqModel,
           messages: payload,
           stream: true,

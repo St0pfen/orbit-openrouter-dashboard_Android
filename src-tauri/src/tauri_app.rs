@@ -4,6 +4,7 @@ use futures_util::StreamExt;
 use openrouter_mobile::http_error::format_http_error;
 use openrouter_mobile::openrouter::{
     chat_request_body, trim_activity, trim_credits, trim_generation, trim_key, trim_models,
+    ChatOptions,
 };
 use openrouter_mobile::{REQUEST_TIMEOUT, STREAM_HANDSHAKE_TIMEOUT};
 use serde_json::{json, Value};
@@ -245,11 +246,21 @@ async fn chat(
     max_completion_tokens: Option<u32>,
     // Legacy alias for older frontends; forwarded as max_completion_tokens.
     max_tokens: Option<u32>,
+    top_p: Option<f64>,
+    seed: Option<i64>,
+    reasoning_effort: Option<String>,
     stream_id: u32,
     on_event: Channel<StreamEvent>,
 ) -> Result<(), String> {
     let key = state.key()?;
-    let body = chat_request_body(&model, &messages, temperature, max_completion_tokens.or(max_tokens));
+    let opts = ChatOptions {
+        temperature,
+        max_completion_tokens: max_completion_tokens.or(max_tokens),
+        top_p,
+        seed,
+        reasoning_effort,
+    };
+    let body = chat_request_body(&model, &messages, &opts);
     let cancel = Arc::new(CancelToken::new());
     state
         .cancels

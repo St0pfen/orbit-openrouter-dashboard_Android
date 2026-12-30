@@ -1,6 +1,7 @@
 use crate::http_error::format_http_error;
 use crate::openrouter::{
     chat_request_body, trim_activity, trim_credits, trim_generation, trim_key, trim_models,
+    ChatOptions,
 };
 use crate::AppState;
 use axum::body::Body;
@@ -299,6 +300,9 @@ struct ChatRequest {
     temperature: Option<f64>,
     #[serde(alias = "max_tokens")]
     max_completion_tokens: Option<u32>,
+    top_p: Option<f64>,
+    seed: Option<i64>,
+    reasoning_effort: Option<String>,
 }
 
 /// POST /api/chat — streams the upstream SSE body through untouched.
@@ -313,7 +317,14 @@ async fn chat(
             return (status, Json(json!({"error": rejection.body_text()}))).into_response();
         }
     };
-    let body = chat_request_body(&req.model, &req.messages, req.temperature, req.max_completion_tokens);
+    let opts = ChatOptions {
+        temperature: req.temperature,
+        max_completion_tokens: req.max_completion_tokens,
+        top_p: req.top_p,
+        seed: req.seed,
+        reasoning_effort: req.reasoning_effort,
+    };
+    let body = chat_request_body(&req.model, &req.messages, &opts);
     let resp = match tokio::time::timeout(
         crate::STREAM_HANDSHAKE_TIMEOUT,
         st.stream_client
