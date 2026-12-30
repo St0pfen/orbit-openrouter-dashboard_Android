@@ -324,8 +324,16 @@ const MetaLib = {
     if (network || (err && err.name === 'TypeError' && err.status == null)) {
       return { kind: 'offline', message, retryable: true };
     }
-    if (err && err.status != null) {
-      return { kind: 'http', status: Number(err.status), message, retryable: true };
+    const status = err && err.status != null ? Number(err.status) : null;
+    const rateLimited = status === 429 || /(^|\D)429(\D|$)|rate limit|too many requests/i.test(message);
+    if (rateLimited) {
+      const ra = err && Number.isFinite(Number(err.retryAfterMs)) && err.retryAfterMs != null
+        ? Number(err.retryAfterMs)
+        : RateLib.parseRetryAfterMessage(message);
+      return { kind: 'rate_limit', status: 429, message, retryable: true, retryAfterMs: ra };
+    }
+    if (status != null) {
+      return { kind: 'http', status, message, retryable: true };
     }
     return { kind: 'error', message, retryable: true };
   },
@@ -478,6 +486,67 @@ const BackLib = {
   },
 };
 
+const RateLib = {
+  // Parse an HTTP Retry-After header (seconds or HTTP-date) into milliseconds.
+  // Returns null when absent/invalid; never negative.
+  parseRetryAfter(value, nowMs) {
+    if (value == null) return null;
+    const s = String(value).trim();
+    if (!s) return null;
+    if (/^-?\d+(\.\d+)?$/.test(s)) {
+      if (s.startsWith('-')) return null;
+      return Math.max(0, Math.round(Number(s) * 1000));
+    }
+    const t = Date.parse(s);
+    if (isNaN(t)) return null;
+    const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+    return Math.max(0, t - now);
+  },
+
+  // Pull a "retry after Ns" hint out of a backend error message.
+  parseRetryAfterMessage(message) {
+    if (message == null) return null;
+    const m = String(message).match(/retry after\s+(\d+(?:\.\d+)?)\s*s/i);
+    return m ? Math.max(0, Math.round(Number(m[1]) * 1000)) : null;
+  },
+
+  // Exponential backoff with bounded additive jitter. `rand` returns [0,1).
+  backoffDelay(attempt, opts) {
+    const o = opts || {};
+    const base = Number(o.baseMs) > 0 ? Number(o.baseMs) : 1000;
+    const max = Number(o.maxMs) > 0 ? Number(o.maxMs) : 30000;
+    const rand = typeof o.rand === 'function' ? Number(o.rand()) : Math.random();
+    const r = Number.isFinite(rand) ? Math.min(1, Math.max(0, rand)) : 0;
+    const n = Math.max(0, Math.floor(Number(attempt) || 0));
+    const exp = Math.min(max, base * Math.pow(2, n));
+    return Math.min(max, Math.round(exp + exp * 0.25 * r));
+  },
+
+  // Delay before retrying: honor an explicit Retry-After, otherwise back off.
+  retryDelayMs(attempt, retryAfterMs, opts) {
+    const o = opts || {};
+    const max = Number(o.maxMs) > 0 ? Number(o.maxMs) : 120000;
+    const ra = Number(retryAfterMs);
+    if (retryAfterMs != null && Number.isFinite(ra) && ra >= 0) {
+      return Math.min(max, Math.round(ra));
+    }
+    return Math.min(max, RateLib.backoffDelay(attempt, { ...o, maxMs: Math.min(max, Number(o.maxMs) > 0 ? Number(o.maxMs) : 30000) }));
+  },
+
+  // True while a cached value is younger than ttlMs.
+  isFresh(fetchedAt, now, ttlMs) {
+    const ttl = Number(ttlMs) >= 0 ? Number(ttlMs) : 30000;
+    const t = Number(fetchedAt);
+    const n = Number(now);
+    return Number.isFinite(t) && Number.isFinite(n) && t > 0 && n >= t && n - t < ttl;
+  },
+
+  // True while a retry backoff window is still active.
+  isCoolingDown(until, now) {
+    return Number(until) > Number(now);
+  },
+};
+
 const UtilLib = {
   // True when the scroll container is within `threshold` px of its bottom.
   nearBottom(scrollTop, clientHeight, scrollHeight, threshold) {
@@ -522,7 +591,8 @@ globalThis.StorageLib = StorageLib;
 globalThis.SseLib = SseLib;
 globalThis.BackLib = BackLib;
 globalThis.MetaLib = MetaLib;
+globalThis.RateLib = RateLib;
 globalThis.UtilLib = UtilLib;
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, UtilLib };
+  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, RateLib, UtilLib };
 }

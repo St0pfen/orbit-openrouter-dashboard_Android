@@ -1,3 +1,4 @@
+use crate::http_error::format_http_error;
 use crate::openrouter::{trim_activity, trim_credits, trim_generation, trim_key, trim_models};
 use crate::AppState;
 use axum::body::Body;
@@ -73,8 +74,28 @@ fn upstream_failed(e: reqwest::Error) -> Response {
         .into_response()
 }
 
+/// Convert a non-success upstream response into a client error. Ordinary errors
+/// pass the upstream status + body through unchanged; 429 responses get a clear
+/// message that includes the Retry-After seconds and keep the header.
+fn upstream_error_response(
+    status: StatusCode,
+    retry_after: Option<String>,
+    bytes: bytes::Bytes,
+) -> Response {
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        let body = String::from_utf8_lossy(&bytes);
+        let msg = format_http_error(status.as_u16(), retry_after.as_deref(), &body);
+        let mut res = (status, Json(json!({ "error": msg }))).into_response();
+        if let Some(ra) = retry_after.and_then(|v| HeaderValue::from_str(&v).ok()) {
+            res.headers_mut().insert(header::RETRY_AFTER, ra);
+        }
+        return res;
+    }
+    (status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response()
+}
+
 /// GET an upstream JSON document with the given bearer key; upstream errors pass
-/// through unchanged (status + body), invalid JSON becomes 502.
+/// through unchanged (status + body, 429 clarified), invalid JSON becomes 502.
 async fn upstream_json(st: &AppState, path: &str, key: &str) -> Result<Value, Response> {
     let resp = match st
         .client
@@ -87,12 +108,17 @@ async fn upstream_json(st: &AppState, path: &str, key: &str) -> Result<Value, Re
         Err(e) => return Err(upstream_failed(e)),
     };
     let status = passthrough_status(resp.status().as_u16());
+    let retry_after = resp
+        .headers()
+        .get(header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     let bytes = match resp.bytes().await {
         Ok(b) => b,
         Err(e) => return Err(upstream_failed(e)),
     };
     if !status.is_success() {
-        return Err((status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response());
+        return Err(upstream_error_response(status, retry_after, bytes));
     }
     serde_json::from_slice::<Value>(&bytes).map_err(|_| {
         (StatusCode::BAD_GATEWAY, Json(json!({"error": "invalid upstream response"}))).into_response()
@@ -110,10 +136,18 @@ fn encode_query(v: &str) -> String {
         .collect()
 }
 
-/// GET /api/credits — account credits, trimmed (inference key is enough).
+/// GET /api/credits — prefer the management key when configured; a plain
+/// inference key that gets 403 is told clearly that credits need an admin key.
 async fn credits(State(st): State<AppState>) -> Response {
-    match upstream_json(&st, "/credits", &st.api_key).await {
+    let using_mgmt = st.management_key.is_some();
+    let key = st.management_key.as_deref().unwrap_or(&st.api_key);
+    match upstream_json(&st, "/credits", key).await {
         Ok(v) => Json(trim_credits(&v)).into_response(),
+        Err(r) if !using_mgmt && r.status() == StatusCode::FORBIDDEN => (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "credits require admin/management key"})),
+        )
+            .into_response(),
         Err(r) => r,
     }
 }
@@ -146,55 +180,17 @@ async fn generation(State(st): State<AppState>, Query(q): Query<GenerationQuery>
 
 /// GET /api/models — fetches the upstream list and trims it; upstream errors pass through.
 async fn models(State(st): State<AppState>) -> Response {
-    let resp = match st
-        .client
-        .get(format!("{}/models", st.base_url))
-        .bearer_auth(&st.api_key)
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => return upstream_failed(e),
-    };
-    let status = passthrough_status(resp.status().as_u16());
-    let bytes = match resp.bytes().await {
-        Ok(b) => b,
-        Err(e) => return upstream_failed(e),
-    };
-    if !status.is_success() {
-        return (status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response();
-    }
-    match serde_json::from_slice::<Value>(&bytes) {
+    match upstream_json(&st, "/models", &st.api_key).await {
         Ok(v) => Json(Value::Array(trim_models(&v))).into_response(),
-        Err(_) => (StatusCode::BAD_GATEWAY, Json(json!({"error": "invalid upstream response"})))
-            .into_response(),
+        Err(r) => r,
     }
 }
 
 /// GET /api/key — trimmed credit info.
 async fn key(State(st): State<AppState>) -> Response {
-    let resp = match st
-        .client
-        .get(format!("{}/key", st.base_url))
-        .bearer_auth(&st.api_key)
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => return upstream_failed(e),
-    };
-    let status = passthrough_status(resp.status().as_u16());
-    let bytes = match resp.bytes().await {
-        Ok(b) => b,
-        Err(e) => return upstream_failed(e),
-    };
-    if !status.is_success() {
-        return (status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response();
-    }
-    match serde_json::from_slice::<Value>(&bytes) {
+    match upstream_json(&st, "/key", &st.api_key).await {
         Ok(v) => Json(trim_key(&v)).into_response(),
-        Err(_) => (StatusCode::BAD_GATEWAY, Json(json!({"error": "invalid upstream response"})))
-            .into_response(),
+        Err(r) => r,
     }
 }
 
@@ -242,6 +238,11 @@ async fn chat(State(st): State<AppState>, Json(req): Json<ChatRequest>) -> Respo
         .and_then(|v| v.to_str().ok())
         .unwrap_or("text/event-stream")
         .to_string();
+    let retry_after = resp
+        .headers()
+        .get(header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| HeaderValue::from_str(v).ok());
     let mut out = Response::new(Body::from_stream(resp.bytes_stream()));
     *out.status_mut() = status;
     out.headers_mut().insert(
@@ -249,5 +250,8 @@ async fn chat(State(st): State<AppState>, Json(req): Json<ChatRequest>) -> Respo
         HeaderValue::from_str(&content_type)
             .unwrap_or(HeaderValue::from_static("text/event-stream")),
     );
+    if let Some(ra) = retry_after {
+        out.headers_mut().insert(header::RETRY_AFTER, ra);
+    }
     out
 }

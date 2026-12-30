@@ -1,6 +1,7 @@
 use crate::keystore::{clear_key as remove_key_file, read_key, validate_key, write_key};
 use crate::stream_logic::{error_message, pump, CancelToken, StreamEvent};
 use futures_util::StreamExt;
+use openrouter_mobile::http_error::format_http_error;
 use openrouter_mobile::openrouter::{
     trim_activity, trim_credits, trim_generation, trim_key, trim_models,
 };
@@ -103,12 +104,21 @@ async fn get_json_with_key(
         .await
         .map_err(|e| format!("upstream request failed: {e}"))?;
     let status = resp.status();
+    let retry_after = resp
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     let body = resp
         .text()
         .await
         .map_err(|e| format!("upstream read failed: {e}"))?;
     if !status.is_success() {
-        return Err(error_message(status.as_u16(), &body));
+        return Err(format_http_error(
+            status.as_u16(),
+            retry_after.as_deref(),
+            &body,
+        ));
     }
     serde_json::from_str(&body).map_err(|_| "invalid upstream response".to_string())
 }
@@ -143,7 +153,38 @@ async fn key_info(state: State<'_, AppState>) -> Result<Value, String> {
 
 #[tauri::command]
 async fn credits(state: State<'_, AppState>) -> Result<Value, String> {
-    let v = get_json(&state, "/credits").await?;
+    // Prefer the separate management key when stored; fall back to the API key.
+    let (key, is_mgmt) = match read_key(&state.mgmt_key_path) {
+        Some(k) => (k, true),
+        None => (state.key()?, false),
+    };
+    let resp = state
+        .request(reqwest::Method::GET, "/credits", &key)
+        .send()
+        .await
+        .map_err(|e| format!("upstream request failed: {e}"))?;
+    let status = resp.status();
+    let retry_after = resp
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("upstream read failed: {e}"))?;
+    if !status.is_success() {
+        if status.as_u16() == 403 && !is_mgmt {
+            return Err("credits require admin/management key".to_string());
+        }
+        return Err(format_http_error(
+            status.as_u16(),
+            retry_after.as_deref(),
+            &body,
+        ));
+    }
+    let v: Value =
+        serde_json::from_str(&body).map_err(|_| "invalid upstream response".to_string())?;
     Ok(trim_credits(&v))
 }
 
@@ -263,8 +304,13 @@ async fn chat_stream(
     .map_err(|e| format!("upstream request failed: {e}"))?;
     if !resp.status().is_success() {
         let status = resp.status().as_u16();
+        let retry_after = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         let text = resp.text().await.unwrap_or_default();
-        return Err(error_message(status, &text));
+        return Err(format_http_error(status, retry_after.as_deref(), &text));
     }
     let chunks = resp.bytes_stream().map(|r| {
         r.map(|b| b.to_vec())
