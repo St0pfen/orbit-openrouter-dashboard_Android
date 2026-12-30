@@ -22,8 +22,8 @@ android {
         applicationId = "de.st0pfen.openroutermobile"
         minSdk = 24
         targetSdk = 37
-        versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
-        versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
+        versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1000").toInt()
+        versionName = tauriProperties.getProperty("tauri.android.versionName", "0.1.0")
     }
     buildTypes {
         getByName("debug") {

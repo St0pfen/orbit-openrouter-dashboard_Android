@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    name: Tests (JS + Rust)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: UI logic tests
+        run: node --test tests/lib.test.mjs
+
+      - name: Server crate tests
+        run: cargo test
+
+      - name: App crate tests (without tauri/glib features)
+        run: cargo test --manifest-path src-tauri/Cargo.toml --no-default-features

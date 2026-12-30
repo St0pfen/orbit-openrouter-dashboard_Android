@@ -1,4 +1,4 @@
-# openrouter-mobile — Plan
+# Orbit — Plan
 
 Single-user Rust service that replaces the cluttered OpenRouter web playground on a
 phone browser with a lean, mobile-first chat UI. One binary, one port, no build
@@ -104,7 +104,8 @@ later. Consequences:
   the existing `openrouter-mobile` path crate and reuses `openrouter::trim_models`,
   `trim_key`, `parse_event`. Existing Axum binary stays untouched and green.
 - Frontend: same `web/` dir as `frontendDist`, `withGlobalTauri: true`, no bundler,
-  no npm. `app.js` gets a transport switch: `window.__TAURI__.core` present →
+  no runtime npm dependencies (`package.json` only pins `engines.node >= 18` and
+  the `test` script). `app.js` gets a transport switch: `window.__TAURI__.core` present →
   `invoke` + `Channel`; otherwise the existing `fetch('/api/*')` preview path.
 - All HTTP in Rust (reqwest, rustls). No HTTP-Referer header (creates a public
   app listing); send `X-OpenRouter-Title: OpenRouter Mobile` and
@@ -125,15 +126,14 @@ later. Consequences:
 
 ## Verification status (2026-12-29)
 
-- Server crate: 9 tests green; live e2e (454 models, SSE stream, browser UI at 390 px).
-- App logic: 9 tests green (`--no-default-features`, host has no glib);
-  `src-tauri/tests/config.rs` guards that `app.windows` declares the `main`
-  window the capability expects.
+- Server crate: 18 tests green (8 unit + 10 API); live e2e (454 models, SSE stream, browser UI at 390 px).
+- App logic: 24 tests green (`--no-default-features`, host has no glib; 18 unit + 6 config guards in
+  `src-tauri/tests/config.rs`: main window, version equality, allowBackup=false, CSP, identifier/applicationId).
 - Frontend Tauri transport (invoke + Channel) exercised in Chromium via an IPC shim
   against the preview server: key screen, save, model picker, streaming answer
   with reasoning + usage line.
 - Release APK built and signed with the Android debug keystore
-  (`dist/openrouter-mobile-0.1.0-arm64-debugsigned.apk`, arm64-v8a, 15 MB).
+  (`dist/orbit-0.1.0-arm64-debugsigned.apk`, arm64-v8a, 15 MB).
 - **Real device** (Samsung SM-F776B, Android 17 / API 37, wireless ADB, 2026-12-29):
   - Bug found: blank screen on the phone — `app.windows` was missing from
     `tauri.conf.json`, so `tauri::app::setup` created no WebView at all (view
@@ -145,6 +145,10 @@ later. Consequences:
     `$0.20 today`), streaming chat works: `Say ok one word please` → `ok`
     with reasoning block + `moonshotai/kimi-k3.2-flash · 133 tok · $0.0001`
     (`docs/device-chat.png`).
+- CI: `.github/workflows/ci.yml` runs `node --test tests/lib.test.mjs`, `cargo test`
+  and `cargo test --manifest-path src-tauri/Cargo.toml --no-default-features`
+  (no Android build). APK: `scripts/build-android.sh` (arm64-only, debug-signed
+  via zipalign/apksigner → `dist/orbit-<version>-arm64-debugsigned.apk`).
 - Open: Play upload keystore + AAB, release (non-debug) keystore.
 
 ## 5. Tests (red first)

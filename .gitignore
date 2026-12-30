@@ -8,3 +8,8 @@ src-tauri/gen/android/build/
 src-tauri/gen/android/local.properties
 
 dist/
+node_modules/
+.DS_Store
+*.apk
+*.aab
+*.idsig
