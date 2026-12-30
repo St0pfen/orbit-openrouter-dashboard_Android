@@ -6,7 +6,7 @@ import path from 'node:path';
 
 const require = createRequire(import.meta.url);
 const here = path.dirname(fileURLToPath(import.meta.url));
-const { A11yLib, ActivityLib, AudioLib, BackLib, BudgetLib, ChatLib, EndpointLib, FormatLib, FreeQuotaLib, ImageLib, LockLib, LogLib, MDLib, MetaLib, ModelLib, NativeLib, OptionsLib, RateLib, RoutingLib, ShareLib, SseLib, StorageLib, StreamLib, UsageLib, UtilLib } = require(path.join(here, '..', 'web', 'lib.js'));
+const { A11yLib, ActivityLib, AudioLib, BackLib, BudgetLib, ChatLib, CompareLib, EndpointLib, FormatLib, FreeQuotaLib, ImageLib, LockLib, LogLib, MDLib, MetaLib, ModelLib, NativeLib, OptionsLib, RateLib, RoutingLib, ShareLib, SseLib, StorageLib, StreamLib, UsageLib, UtilLib } = require(path.join(here, '..', 'web', 'lib.js'));
 
 // ---- MDLib.parse ----
 
@@ -2368,4 +2368,39 @@ test('summarizeKeys: normalizes /keys payloads read-only', () => {
   });
   assert.deepEqual(OptionsLib.summarizeKeys(null), { total: 0, disabled: 0, keys: [] });
   assert.deepEqual(OptionsLib.summarizeKeys({ data: [] }), { total: 0, disabled: 0, keys: [] });
+});
+
+// ---- H1 compare / model duel helpers ----
+
+test('CompareLib.targets: compare mode adds the second model once', () => {
+  assert.deepEqual(CompareLib.targets('a/one', ''), ['a/one']);
+  assert.deepEqual(CompareLib.targets('a/one', null), ['a/one']);
+  assert.deepEqual(CompareLib.targets('a/one', 'a/one'), ['a/one']);
+  assert.deepEqual(CompareLib.targets('a/one', 'b/two'), ['a/one', 'b/two']);
+  assert.deepEqual(CompareLib.targets(' a/one ', ' b/two '), ['a/one', 'b/two']);
+  assert.deepEqual(CompareLib.targets('', 'b/two'), []);
+  assert.deepEqual(CompareLib.targets(null, 'b/two'), []);
+});
+
+test('CompareLib.active: only true when a distinct second model is set', () => {
+  assert.equal(CompareLib.active('a/one', 'b/two'), true);
+  assert.equal(CompareLib.active('a/one', 'a/one'), false);
+  assert.equal(CompareLib.active('a/one', ''), false);
+  assert.equal(CompareLib.active('', 'b/two'), false);
+});
+
+test('CompareLib.secondModelOptions: sorted, skips primary and malformed rows', () => {
+  const models = [
+    { id: 'z/x', name: 'Zeta' },
+    { id: 'a/x', name: 'Alpha' },
+    { id: 'skip/me', name: 'Alpha' },
+    { id: '' },
+    null,
+  ];
+  assert.deepEqual(CompareLib.secondModelOptions(models, 'skip/me'), [
+    { id: 'a/x', name: 'Alpha' },
+    { id: 'z/x', name: 'Zeta' },
+  ]);
+  assert.deepEqual(CompareLib.secondModelOptions(null, 'a/x'), []);
+  assert.deepEqual(CompareLib.secondModelOptions([{ id: 'only' }], 'a/x'), [{ id: 'only', name: 'only' }]);
 });

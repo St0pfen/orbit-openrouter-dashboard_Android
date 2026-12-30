@@ -1,5 +1,5 @@
 const $ = (s) => document.querySelector(s);
-const TOKEN_KEY = 'orm.token', CONV_KEY = 'orm.convs', CUR_KEY = 'orm.cur', MODEL_KEY = 'orm.model', LOG_KEY = 'orm.logs', FAVS_KEY = 'orm.favs', WEB_KEY = 'orm.websearch';
+const TOKEN_KEY = 'orm.token', CONV_KEY = 'orm.convs', CUR_KEY = 'orm.cur', MODEL_KEY = 'orm.model', LOG_KEY = 'orm.logs', FAVS_KEY = 'orm.favs', WEB_KEY = 'orm.websearch', CMP_KEY = 'orm.compareSecond';
 const BUDGET_KEY = 'orm.budget', BUDGET_LEVEL_KEY = 'orm.budgetLevel', FREEQ_KEY = 'orm.freeq';
 const SYS_KEY = 'orm.sys', PROMPTS_KEY = 'orm.prompts';
 // Built-in parameter presets applied to the current chat's c.params.
@@ -28,9 +28,10 @@ let pendingImages = [], pendingGen = 0, imageInflight = 0;
 let modelFilter = 'all', modelSort = 'name';
 let curId = localStorage.getItem(CUR_KEY), model = localStorage.getItem(MODEL_KEY) || '';
 let webSearch = localStorage.getItem(WEB_KEY) === '1';
-let abort = null, streaming = false, afterToken = null, sheetMode = '';
+let compareModel = localStorage.getItem(CMP_KEY) || '';
+let streaming = false, afterToken = null, sheetMode = '';
 let keyStored = !!token, backGuard = false, ignorePop = false;
-let streamSeq = 0, activeStream = 0, cancelStream = null, activeLog = null;
+let streamSeq = 0, activeStreamIds = [], abortControllers = [], cancelStream = null, activeLog = null;
 let endpointModel = null;
 const endpointCache = new Map();
 let keyFetchedAt = 0, keyRetryAt = 0, keyAttempt = 0, keyInFlight = null;
@@ -155,7 +156,7 @@ function imageUrlsOf(content) {
 }
 function bubbleEl(m) {
   const d = document.createElement('div');
-  d.className = 'msg ' + m.role;
+  d.className = 'msg ' + m.role + (m.compare ? ' compare' : '');
   if (m.role === 'assistant') {
     const det = document.createElement('details');
     det.className = 'reason';
@@ -270,9 +271,12 @@ function render() {
 }
 
 // ---- header ----
-function webEnabled() {
-  const m = models.find((x) => x.id === model);
+function webEnabledFor(modelId) {
+  const m = models.find((x) => x.id === modelId);
   return webSearch && ChatLib.modelSupportsTools(m);
+}
+function webEnabled() {
+  return webEnabledFor(model);
 }
 function syncWebToggle() {
   if (!webBtn) return;
@@ -298,8 +302,12 @@ function setModelLabel() {
     return;
   }
   const m = models.find((x) => x.id === model);
-  btn.textContent = (m ? m.name : model || 'Choose model') + ' ▾';
-  btn.title = '';
+  const second = CompareLib.active(model, compareModel)
+    ? models.find((x) => x.id === compareModel)
+    : null;
+  btn.textContent = (m ? m.name : model || 'Choose model') +
+    (second ? ' vs ' + (second.name || second.id) : '') + ' ▾';
+  btn.title = second ? 'Compare mode: each message goes to both models' : '';
 }
 function renderCredit(k) {
   const chip = $('#credit');
@@ -1719,6 +1727,44 @@ function renderOptions(body) {
   };
   lockRow.append(lockText, lockToggle);
   body.append(lockRow, div('sheet-note', 'Uses the optional Tauri biometric plugin (window.__TAURI__.biometric).'));
+  // --- Compare mode (model duel) ---
+  body.append(div('section-title', 'Compare (model duel)'));
+  const cmpSel = document.createElement('select');
+  cmpSel.className = 'opt-input';
+  cmpSel.setAttribute('aria-label', 'Second model for compare mode');
+  const offOpt = document.createElement('option');
+  offOpt.value = '';
+  offOpt.textContent = 'Off';
+  cmpSel.append(offOpt);
+  const cmpOpts = CompareLib.secondModelOptions(models, model);
+  if (compareModel && compareModel !== model && !cmpOpts.some((o) => o.id === compareModel)) {
+    cmpOpts.unshift({ id: compareModel, name: compareModel });
+  }
+  for (const o of cmpOpts) {
+    const opt = document.createElement('option');
+    opt.value = o.id;
+    opt.textContent = o.name;
+    cmpSel.append(opt);
+  }
+  const compareOn = CompareLib.active(model, compareModel);
+  cmpSel.value = compareOn ? compareModel : '';
+  cmpSel.onchange = () => {
+    if (!chatMutable()) { cmpSel.value = compareOn ? compareModel : ''; return; }
+    compareModel = cmpSel.value;
+    StorageLib.write(localStorage, CMP_KEY, compareModel, () => notice(QUOTA_MSG));
+    setModelLabel();
+    fillSheet();
+  };
+  const cmpRow = div('opt-row');
+  cmpRow.append(cmpSel);
+  body.append(cmpRow);
+  body.append(div(
+    'sheet-note',
+    compareOn
+      ? 'Each message is sent to both models at once; answers appear as two tagged messages.'
+      : 'Pick a second model to send every message to two models at once.'
+  ));
+
   // --- System prompt profiles ---
   body.append(div('section-title', 'System prompt'));
   const sel = document.createElement('select');
@@ -2228,8 +2274,8 @@ function hideToken() {
 function stopStream() {
   if (!streaming) return;
   if (cancelStream) cancelStream();
-  if (TAURI) invoke('cancel_chat', { streamId: activeStream }).catch(() => {});
-  else if (abort) abort.abort();
+  if (TAURI) for (const id of activeStreamIds) invoke('cancel_chat', { streamId: id }).catch(() => {});
+  else for (const a of abortControllers) a.abort();
 }
 function applyBackAction(action) {
   if (action === 'log-list') { activeLog = null; fillSheet(); }
@@ -2463,14 +2509,94 @@ function chatMutable() {
   }
   return true;
 }
+// Run one streamed chat request into msg/node. Resolves with the generation id;
+// rejects on request/stream/auth errors or AbortError. ctl carries the
+// per-target cancel handle so compare mode can stop every stream at once.
+async function runTarget(reqModel, payload, params, sessionId, tools, routing, msg, node, ctl) {
+  let streamGenId = '';
+  if (TAURI) {
+    ctl.streamId = ++streamSeq;
+    activeStreamIds.push(ctl.streamId);
+    let streamErr = null;
+    const ch = new window.__TAURI__.core.Channel();
+    ch.onmessage = (ev) => {
+      if (ev.type === 'delta') {
+        if (ev.id) streamGenId = ev.id;
+        applyDelta(msg, node, ev.content, ev.reasoning);
+      } else if (ev.type === 'finish') {
+        if (ev.id) streamGenId = ev.id;
+        applyFinish(msg, node, ev.usage);
+      } else if (ev.type === 'annotations') {
+        applyAnnotations(msg, node, ev.annotations);
+      } else if (ev.type === 'error') streamErr = streamErr || new Error(ev.message || 'stream error');
+    };
+    await invoke('chat', {
+      model: reqModel,
+      messages: payload,
+      sessionId,
+      tools,
+      streamId: ctl.streamId,
+      onEvent: ch,
+      provider: routing,
+      ...OptionsLib.tauriArgs(params),
+    });
+    if (streamErr) throw streamErr;
+  } else {
+    const res = await fetch('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...hdr() },
+      body: JSON.stringify(ChatLib.toolRequestBody({
+        ...params,
+        model: reqModel,
+        messages: payload,
+        stream: true,
+        stream_options: { include_usage: true },
+        session_id: sessionId,
+        ...(routing ? { provider: routing } : {}),
+      }, !!tools)),
+      signal: ctl.abort.signal,
+    });
+    if (res.status === 401) { const err = new Error('unauthorized'); err.unauthorized = true; throw err; }
+    if (!res.ok) throw new Error(await errorText(res));
+    const genHeader = res.headers.get('X-Generation-Id');
+    if (genHeader) streamGenId = genHeader.trim();
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    const handleLine = (line) => {
+      const ev = SseLib.parseLine(line);
+      if (!ev) return;
+      if (ev.type === 'error') throw new Error(ev.message || 'stream error');
+      if (ev.id) streamGenId = ev.id;
+      if (ev.type === 'delta') applyDelta(msg, node, ev.content, ev.reasoning);
+      if (ev.annotations) applyAnnotations(msg, node, ev.annotations);
+      if (ev.usage) applyFinish(msg, node, ev.usage);
+    };
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const lines = buf.split('\n');
+      buf = lines.pop();
+      for (const line of lines) handleLine(line);
+    }
+    buf += dec.decode();
+    if (buf) {
+      for (const line of buf.split('\n')) handleLine(line);
+    }
+  }
+  return streamGenId;
+}
+
 async function send() {
   if (streaming) return;
   const text = input.value.trim();
   if (!text && !pendingImages.length) return;
   if (!model) { openSheet('Models', 'models'); return; }
-  const reqModel = model;
+  // Compare mode sends the same prompt to both models; otherwise just one.
+  const targets = CompareLib.targets(model, compareModel);
   const convId = curId;
-  recordFreeRequest(reqModel);
+  for (const id of targets) recordFreeRequest(id);
   input.value = '';
   autoGrow();
   const images = pendingImages.slice();
@@ -2482,110 +2608,49 @@ async function send() {
   const c = cur();
   c.updatedAt = Date.now();
   const chatSpentBefore = BudgetLib.chatSpend(c.messages);
-  c.messages.push({ role: 'user', content });
+  const userMsg = { role: 'user', content };
+  c.messages.push(userMsg);
   const payload = c.messages
     .filter((m) => m.role !== 'error')
     .map((m) => ({ role: m.role, content: m.content }));
   const sysMsg = OptionsLib.buildSystemMessage((sysProfileForChat(c) || {}).content);
   if (sysMsg) payload.unshift(sysMsg);
   const params = OptionsLib.filterParams(c.params);
-  const msg = { role: 'assistant', content: '', reasoning: '', model: reqModel, annotations: [], streaming: true };
-  c.messages.push(msg);
-  const node = bubbleEl(msg);
-  chatEl.append(node);
+  const sessionId = UsageLib.sessionIdFor(convId);
+  const startedAt = Date.now();
+  const entries = targets.map((id) => {
+    const msg = { role: 'assistant', content: '', reasoning: '', model: id, annotations: [], streaming: true };
+    if (targets.length > 1) msg.compare = true;
+    msg.startedAt = startedAt;
+    c.messages.push(msg);
+    const node = bubbleEl(msg);
+    chatEl.append(node);
+    const ctl = { cancelled: false, abort: TAURI ? null : new AbortController(), streamId: 0 };
+    return { model: id, msg, node, ctl, genId: '', error: null };
+  });
+  abortControllers = entries.map((e) => e.ctl.abort).filter(Boolean);
+  activeStreamIds = [];
   scrollDown();
-  abort = TAURI ? null : new AbortController();
   setStreaming(true);
   announce('start');
-  let failed = false, streamCancelled = false, streamGenId = '';
-  const startedAt = Date.now();
-  msg.startedAt = startedAt;
-  const sessionId = UsageLib.sessionIdFor(convId);
-  const tools = ChatLib.toolOptions(webEnabled());
-  cancelStream = () => { streamCancelled = true; };
+  let anyFailed = false, anyCancelled = false, loggedAny = false;
+  cancelStream = () => { for (const e of entries) e.ctl.cancelled = true; };
   try {
     save();
-    if (TAURI) {
-      activeStream = ++streamSeq;
-      let streamErr = null;
-      const ch = new window.__TAURI__.core.Channel();
-      ch.onmessage = (ev) => {
-        if (ev.type === 'delta') {
-          if (ev.id) streamGenId = ev.id;
-          applyDelta(msg, node, ev.content, ev.reasoning);
-        } else if (ev.type === 'finish') {
-          if (ev.id) streamGenId = ev.id;
-          applyFinish(msg, node, ev.usage);
-        } else if (ev.type === 'annotations') {
-          applyAnnotations(msg, node, ev.annotations);
-        }
-        else if (ev.type === 'error') streamErr = streamErr || new Error(ev.message || 'stream error');
-      };
-      const routing = RoutingLib.buildProvider(c.routing);
-      await invoke('chat', {
-        model: reqModel,
-        messages: payload,
-        sessionId,
-        tools,
-        streamId: activeStream,
-        onEvent: ch,
-        provider: routing,
-        ...OptionsLib.tauriArgs(params),
-      });
-      if (streamErr) throw streamErr;
-    } else {
-      const routing = RoutingLib.buildProvider(c.routing);
-      const bodyBase = ChatLib.toolRequestBody({
-        ...params,
-        model: reqModel,
-        messages: payload,
-        stream: true,
-        stream_options: { include_usage: true },
-        session_id: sessionId,
-      }, webEnabled());
-      if (routing) bodyBase.provider = routing;
-      const res = await fetch('/api/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...hdr() },
-        body: JSON.stringify(bodyBase),
-        signal: abort.signal,
-      });
-      if (res.status === 401) { const err = new Error('unauthorized'); err.unauthorized = true; throw err; }
-      if (!res.ok) throw new Error(await errorText(res));
-      const genHeader = res.headers.get('X-Generation-Id');
-      if (genHeader) streamGenId = genHeader.trim();
-      const reader = res.body.getReader();
-      const dec = new TextDecoder();
-      let buf = '';
-      const handleLine = (line) => {
-        const ev = SseLib.parseLine(line);
-        if (!ev) return;
-        if (ev.type === 'error') throw new Error(ev.message || 'stream error');
-        if (ev.id) streamGenId = ev.id;
-        if (ev.type === 'delta') applyDelta(msg, node, ev.content, ev.reasoning);
-        if (ev.annotations) applyAnnotations(msg, node, ev.annotations);
-        if (ev.usage) applyFinish(msg, node, ev.usage);
-      };
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buf += dec.decode(value, { stream: true });
-        const lines = buf.split('\n');
-        buf = lines.pop();
-        for (const line of lines) handleLine(line);
-      }
-      buf += dec.decode();
-      if (buf) {
-        for (const line of buf.split('\n')) handleLine(line);
-      }
-    }
-  } catch (e) {
-    if (e.name === 'AbortError') {
-      // user pressed Stop: keep the partial answer
-    } else if (e.unauthorized || (TAURI && isAuthError(e))) {
-      failed = true;
-      c.messages.pop();
-      c.messages.pop();
+    await Promise.all(entries.map((e) => {
+      const tools = ChatLib.toolOptions(webEnabledFor(e.model));
+      return runTarget(e.model, payload, params, sessionId, tools, RoutingLib.buildProvider(c.routing), e.msg, e.node, e.ctl)
+        .then((genId) => { e.genId = genId; }, (err) => { e.error = err; });
+    }));
+    const authFail = entries.some((e) => {
+      const err = e.error;
+      return !!err && !e.ctl.cancelled && (err.unauthorized || (TAURI && isAuthError(err)));
+    });
+    if (authFail) {
+      // Auth failures abort the whole duel: drop the prompt and every answer,
+      // restore the draft and ask for a fresh key (same as single-model send).
+      anyFailed = true;
+      c.messages = c.messages.filter((m) => m !== userMsg && !entries.some((e) => e.msg === m));
       save();
       if (curId === convId) render();
       const restored = StreamLib.restoreDraft({ text: input.value, images: pendingImages }, draft);
@@ -2594,46 +2659,35 @@ async function send() {
       autoGrow();
       renderPending();
       showToken(send);
-    } else {
-      failed = true;
-      c.messages = StreamLib.afterStreamError(c.messages, msg, (e && e.message) || String(e) || 'request failed');
-      save();
-      if (curId === convId) render();
+      return;
     }
-  } finally {
-    abort = null;
-    cancelStream = null;
-    cancelPaint();
-    msg.streaming = false;
-    msg.ms = Date.now() - startedAt;
-    setStreaming(false);
-    announce(failed ? 'error' : streamCancelled ? 'stopped' : 'done');
-    if (!failed) {
+    let structureChanged = false;
+    for (const e of entries) {
+      const msg = e.msg, err = e.error;
+      const cancelled = e.ctl.cancelled || (!!err && err.name === 'AbortError');
+      const failed = !!err && !cancelled;
+      if (cancelled) anyCancelled = true;
+      msg.streaming = false;
+      msg.ms = Date.now() - startedAt;
+      if (failed) {
+        anyFailed = true;
+        // Failure isolation: only the failing model's bubble is replaced by an
+        // error note; the other model's answer is kept untouched.
+        c.messages = StreamLib.afterStreamError(c.messages, msg, (err && err.message) || String(err) || 'request failed');
+        structureChanged = true;
+        continue;
+      }
       const shouldLog = LogLib.shouldLogStream({
-        content: msg.content,
-        reasoning: msg.reasoning,
-        usage: msg.usage,
-        failed,
+        content: msg.content, reasoning: msg.reasoning, usage: msg.usage, failed,
       });
       if (!msg.content && !msg.reasoning) msg.content = '(no content)';
-      save();
-      // Repaint the finished bubble in place so the scroll position is kept.
-      if (node.isConnected) paint(node, msg);
-      else if (curId === convId) render();
-      refreshKey();
-      const chatLimit = Number(c.budget);
-      if (Number.isFinite(chatLimit) && chatLimit > 0) {
-        const chatSpent = BudgetLib.chatSpend(c.messages);
-        if (chatSpent >= chatLimit && chatSpentBefore < chatLimit) {
-          notice(`Chat budget reached: ${money(chatSpent, 2)} of ${money(chatLimit, 2)}.`);
-        }
-      }
       if (shouldLog) {
+        loggedAny = true;
         const usageN = UsageLib.numbers(msg.usage);
         addLog({
-          id: streamGenId,
+          id: e.genId,
           ts: Date.now(),
-          model: reqModel,
+          model: e.model,
           prompt: ModelLib.contentText(content),
           reply: msg.content,
           reasoning: msg.reasoning,
@@ -2643,12 +2697,32 @@ async function send() {
           cached_tokens: usageN.cached,
           reasoning_tokens: usageN.reasoning,
           cost: msg.usage && msg.usage.cost != null ? msg.usage.cost : null,
-          ms: Date.now() - startedAt,
-          ...(streamCancelled ? { cancelled: true } : {}),
+          ms: msg.ms,
+          ...(cancelled ? { cancelled: true } : {}),
         });
-        if (sheet.open && sheetMode === 'logs' && !activeLog) fillSheet();
+      }
+      if (e.node.isConnected) paint(e.node, msg);
+      else structureChanged = true;
+    }
+    cancelPaint();
+    save();
+    if (curId === convId && structureChanged) render();
+    refreshKey();
+    const chatLimit = Number(c.budget);
+    if (Number.isFinite(chatLimit) && chatLimit > 0) {
+      const chatSpent = BudgetLib.chatSpend(c.messages);
+      if (chatSpent >= chatLimit && chatSpentBefore < chatLimit) {
+        notice(`Chat budget reached: ${money(chatSpent, 2)} of ${money(chatLimit, 2)}.`);
       }
     }
+    if (loggedAny && sheet.open && sheetMode === 'logs' && !activeLog) fillSheet();
+  } finally {
+    abortControllers = [];
+    activeStreamIds = [];
+    cancelStream = null;
+    cancelPaint();
+    setStreaming(false);
+    announce(anyFailed ? 'error' : anyCancelled ? 'stopped' : 'done');
     input.focus();
   }
 }
