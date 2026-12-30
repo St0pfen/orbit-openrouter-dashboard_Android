@@ -1159,6 +1159,13 @@ test('a11y: live messages are short status strings', () => {
   assert.equal(A11yLib.liveMessage('unknown'), '');
 });
 
+test('chatPinLabel: names the chat and the pin action', () => {
+  assert.equal(A11yLib.chatPinLabel('Trip planning', false), 'Pin chat Trip planning');
+  assert.equal(A11yLib.chatPinLabel('Trip planning', true), 'Unpin chat Trip planning');
+  assert.equal(A11yLib.chatPinLabel('', false), 'Pin chat');
+  assert.equal(A11yLib.chatPinLabel(null, true), 'Unpin chat');
+});
+
 // ---- ChatLib.canMutate ----
 
 test('canMutate: allowed when idle', () => {
@@ -1168,6 +1175,107 @@ test('canMutate: allowed when idle', () => {
 
 test('canMutate: blocked while a reply is streaming', () => {
   assert.equal(ChatLib.canMutate(true), false);
+});
+
+// ---- ChatLib title / filter / sort / remove ----
+
+test('chatTitle: prefers a non-empty custom title, trimmed', () => {
+  assert.equal(ChatLib.chatTitle({ title: '  Trip planning  ', messages: [{ role: 'user', content: 'hi' }] }), 'Trip planning');
+});
+
+test('chatTitle: falls back to the first user message, collapsed and capped at 60 chars', () => {
+  const c = { title: '', messages: [{ role: 'assistant', content: 'greeting' }, { role: 'user', content: '  Hello\n   world  ' }] };
+  assert.equal(ChatLib.chatTitle(c), 'Hello world');
+  const long = { messages: [{ role: 'user', content: 'x'.repeat(80) }] };
+  assert.equal(ChatLib.chatTitle(long), 'x'.repeat(60));
+});
+
+test('chatTitle: reads text parts from array content and ignores images', () => {
+  const c = { messages: [{ role: 'user', content: [{ type: 'text', text: 'Describe this' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AA' } }] }] };
+  assert.equal(ChatLib.chatTitle(c), 'Describe this');
+});
+
+test('chatTitle: empty or legacy-shaped chats yield "Empty chat"', () => {
+  assert.equal(ChatLib.chatTitle({ messages: [] }), 'Empty chat');
+  assert.equal(ChatLib.chatTitle({ title: '   ', messages: [] }), 'Empty chat');
+  assert.equal(ChatLib.chatTitle({}), 'Empty chat');
+  assert.equal(ChatLib.chatTitle({ messages: [{ role: 'assistant', content: 'only assistant' }] }), 'Empty chat');
+  assert.equal(ChatLib.chatTitle(null), 'Empty chat');
+  assert.equal(ChatLib.chatTitle(undefined), 'Empty chat');
+});
+
+test('filterChats: empty query returns all chats unchanged', () => {
+  const convs = [{ id: 'a', title: 'Trip planning', messages: [] }, { id: 'b', messages: [{ role: 'user', content: 'poem' }] }];
+  assert.deepEqual(ChatLib.filterChats(convs, ''), convs);
+  assert.deepEqual(ChatLib.filterChats(convs, '   '), convs);
+  assert.deepEqual(ChatLib.filterChats(convs, null), convs);
+});
+
+test('filterChats: matches custom title, case-insensitively', () => {
+  const convs = [
+    { id: 'a', title: 'Trip planning', messages: [{ role: 'user', content: 'hotels in Rome' }] },
+    { id: 'b', messages: [{ role: 'user', content: 'Write a poem' }, { role: 'assistant', content: 'Roses are red' }] },
+  ];
+  assert.deepEqual(ChatLib.filterChats(convs, 'TRIP').map((c) => c.id), ['a']);
+});
+
+test('filterChats: matches user and assistant message text', () => {
+  const convs = [
+    { id: 'a', title: 'Trip planning', messages: [{ role: 'user', content: 'hotels in Rome' }] },
+    { id: 'b', messages: [{ role: 'user', content: 'Write a poem' }, { role: 'assistant', content: 'Roses are red' }] },
+    { id: 'c', title: '', messages: [] },
+  ];
+  assert.deepEqual(ChatLib.filterChats(convs, 'rome').map((c) => c.id), ['a']);
+  assert.deepEqual(ChatLib.filterChats(convs, 'ROSES').map((c) => c.id), ['b']);
+  assert.deepEqual(ChatLib.filterChats(convs, 'poem').map((c) => c.id), ['b']);
+  assert.deepEqual(ChatLib.filterChats(convs, 'zzz'), []);
+});
+
+test('filterChats: tolerates missing messages and non-array input', () => {
+  const convs = [{ id: 'legacy' }, { id: 'a', messages: [{ role: 'user', content: 'alpha' }] }];
+  assert.deepEqual(ChatLib.filterChats(convs, '').map((c) => c.id), ['legacy', 'a']);
+  assert.deepEqual(ChatLib.filterChats(convs, 'alpha').map((c) => c.id), ['a']);
+  assert.deepEqual(ChatLib.filterChats(null, 'x'), []);
+  assert.deepEqual(ChatLib.filterChats(undefined, ''), []);
+});
+
+test('sortChats: pinned chats first, then newest updatedAt, stable ties', () => {
+  const old = { id: 'old', updatedAt: 100 };
+  const recent = { id: 'recent', updatedAt: 300 };
+  const pinOld = { id: 'pin-old', pinned: true, updatedAt: 50 };
+  const pinNew = { id: 'pin-new', pinned: true, updatedAt: 200 };
+  const tie = { id: 'tie', updatedAt: 300 };
+  const input = [old, recent, pinOld, pinNew, tie];
+  const out = ChatLib.sortChats(input);
+  assert.deepEqual(out.map((c) => c.id), ['pin-new', 'pin-old', 'recent', 'tie', 'old']);
+  assert.deepEqual(input.map((c) => c.id), ['old', 'recent', 'pin-old', 'pin-new', 'tie']);
+});
+
+test('sortChats: missing/invalid updatedAt sorts last while keeping legacy order', () => {
+  const legacy1 = { id: 'legacy1' };
+  const legacy2 = { id: 'legacy2', updatedAt: 'nope' };
+  const legacy3 = { id: 'legacy3' };
+  const dated = { id: 'dated', updatedAt: 10 };
+  const pinnedLegacy = { id: 'pinned-legacy', pinned: true };
+  const out = ChatLib.sortChats([legacy1, legacy2, dated, legacy3, pinnedLegacy]);
+  assert.deepEqual(out.map((c) => c.id), ['pinned-legacy', 'dated', 'legacy1', 'legacy2', 'legacy3']);
+  assert.deepEqual(ChatLib.sortChats(null), []);
+});
+
+test('removeConv: removes by id without mutating the input', () => {
+  const convs = [{ id: 'a' }, { id: 'b' }, { id: 'c' }];
+  const out = ChatLib.removeConv(convs, 'b');
+  assert.deepEqual(out.map((c) => c.id), ['a', 'c']);
+  assert.deepEqual(convs.map((c) => c.id), ['a', 'b', 'c']);
+  assert.notEqual(out, convs);
+});
+
+test('removeConv: unknown/null id returns a copy and tolerates non-arrays', () => {
+  const convs = [{ id: 'a' }];
+  assert.deepEqual(ChatLib.removeConv(convs, 'zzz'), [{ id: 'a' }]);
+  assert.deepEqual(ChatLib.removeConv(convs, undefined), [{ id: 'a' }]);
+  assert.notEqual(ChatLib.removeConv(convs, 'zzz'), convs);
+  assert.deepEqual(ChatLib.removeConv(null, 'a'), []);
 });
 
 // ---- StreamLib ----

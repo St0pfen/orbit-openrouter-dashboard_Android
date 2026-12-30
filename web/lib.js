@@ -805,6 +805,12 @@ const A11yLib = {
     };
     return map[kind] || '';
   },
+
+  // Accessible name for a chat pin toggle, including chat title and state.
+  chatPinLabel(name, pressed) {
+    const label = String(name == null ? '' : name).trim();
+    return (pressed ? 'Unpin' : 'Pin') + ' chat' + (label ? ' ' + label : '');
+  },
 };
 
 const ChatLib = {
@@ -813,6 +819,62 @@ const ChatLib = {
   // locked until the reply finishes or is stopped.
   canMutate(streaming) {
     return !streaming;
+  },
+
+  // Display title for a chat: the custom title when set, otherwise a short
+  // single-line excerpt of the first user message. Tolerates legacy chats
+  // without title/messages.
+  chatTitle(c) {
+    if (!c || typeof c !== 'object') return 'Empty chat';
+    const custom = typeof c.title === 'string' ? c.title.trim() : '';
+    if (custom) return custom;
+    const msgs = Array.isArray(c.messages) ? c.messages : [];
+    const first = msgs.find((m) => m && m.role === 'user');
+    const text = first ? ModelLib.contentText(first.content).replace(/\s+/g, ' ').trim() : '';
+    return text ? text.slice(0, 60) : 'Empty chat';
+  },
+
+  // Chats whose title or any message text contains the query (case-insensitive).
+  // An empty query returns a copy of all chats.
+  filterChats(convs, q) {
+    const list = Array.isArray(convs) ? convs : [];
+    const query = String(q == null ? '' : q).trim().toLowerCase();
+    if (!query) return list.slice();
+    return list.filter((c) => {
+      if (!c) return false;
+      if (ChatLib.chatTitle(c).toLowerCase().includes(query)) return true;
+      const msgs = Array.isArray(c.messages) ? c.messages : [];
+      return msgs.some((m) => m && ModelLib.contentText(m.content).toLowerCase().includes(query));
+    });
+  },
+
+  // Pinned chats first, then newest updatedAt. Missing/invalid timestamps sort
+  // last; ties keep their existing order. Does not mutate the input.
+  sortChats(convs) {
+    const list = Array.isArray(convs) ? convs : [];
+    const rank = (c, i) => {
+      const t = Number(c && c.updatedAt);
+      return {
+        pinned: c && c.pinned ? 1 : 0,
+        updatedAt: Number.isFinite(t) && t > 0 ? t : 0,
+        i,
+      };
+    };
+    return list
+      .map((c, i) => ({ c, r: rank(c, i) }))
+      .sort((a, b) => {
+        if (a.r.pinned !== b.r.pinned) return b.r.pinned - a.r.pinned;
+        if (a.r.updatedAt !== b.r.updatedAt) return b.r.updatedAt - a.r.updatedAt;
+        return a.r.i - b.r.i;
+      })
+      .map((x) => x.c);
+  },
+
+  // Copy of the conversation list without the chat with the given id.
+  removeConv(convs, id) {
+    const list = Array.isArray(convs) ? convs : [];
+    if (id == null) return list.slice();
+    return list.filter((c) => !c || c.id !== id);
   },
 };
 
