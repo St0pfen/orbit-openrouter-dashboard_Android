@@ -3,7 +3,8 @@ use crate::stream_logic::{error_message, pump, CancelToken, StreamEvent};
 use futures_util::StreamExt;
 use openrouter_mobile::http_error::format_http_error;
 use openrouter_mobile::openrouter::{
-    chat_request_body, trim_activity, trim_credits, trim_generation, trim_key, trim_models,
+    chat_request_body, endpoint_path, trim_activity, trim_credits, trim_endpoints, trim_generation,
+    trim_key, trim_models,
 };
 use openrouter_mobile::{REQUEST_TIMEOUT, STREAM_HANDSHAKE_TIMEOUT};
 use serde_json::{json, Value};
@@ -143,6 +144,13 @@ fn encode_query(v: &str) -> String {
 async fn models(state: State<'_, AppState>) -> Result<Vec<Value>, String> {
     let v = get_json(&state, "/models").await?;
     Ok(trim_models(&v))
+}
+
+#[tauri::command]
+async fn endpoints(state: State<'_, AppState>, model: String) -> Result<Value, String> {
+    let path = endpoint_path(&model).ok_or_else(|| "invalid model id".to_string())?;
+    let v = get_json(&state, &path).await?;
+    Ok(trim_endpoints(&v))
 }
 
 #[tauri::command]
@@ -351,6 +359,7 @@ pub fn run() {
             save_key,
             clear_key,
             models,
+            endpoints,
             key_info,
             credits,
             activity,

@@ -771,7 +771,11 @@ const BackLib = {
   // Route a hardware/gesture back press to the innermost dismissible UI layer.
   route(state) {
     const s = state || {};
-    if (s.sheetOpen) return s.logDetail ? 'log-list' : 'close-sheet';
+    if (s.sheetOpen) {
+      if (s.logDetail) return 'log-list';
+      if (s.endpointDetail) return 'endpoint-list';
+      return 'close-sheet';
+    }
     if (s.tokenOpen && s.tokenDismissable) return 'hide-token';
     if (s.streaming) return 'stop-stream';
     return 'default';
@@ -967,6 +971,90 @@ const ImageLib = {
   },
 };
 
+const EndpointLib = {
+  // Model ids may carry a :variant suffix; endpoints are per base model, so
+  // the key strips the variant after the first colon.
+  modelKey(id) {
+    return String(id == null ? '' : id).trim().split(':')[0];
+  },
+
+  fmtUptime(v) {
+    if (v == null || v === '' || typeof v === 'boolean') return '—';
+    const n = Number(v);
+    if (!Number.isFinite(n) || n < 0) return '—';
+    const pct = n <= 1 ? n * 100 : n;
+    return pct.toFixed(1).replace(/\.0$/, '') + '%';
+  },
+
+  fmtLatency(v) {
+    if (v == null || v === '' || typeof v === 'boolean') return '—';
+    const n = Number(v);
+    if (!Number.isFinite(n) || n < 0) return '—';
+    if (n >= 1) return n.toFixed(1).replace(/\.0$/, '') + 's';
+    return Math.max(1, Math.round(n * 1000)) + 'ms';
+  },
+
+  fmtThroughput(v) {
+    if (v == null || v === '' || typeof v === 'boolean') return '—';
+    const n = Number(v);
+    if (!Number.isFinite(n) || n < 0) return '—';
+    const label = n >= 10 ? String(Math.round(n)) : n.toFixed(1).replace(/\.0$/, '');
+    return label + ' tok/s';
+  },
+
+  // Summarise /api/endpoints (or Tauri endpoints) payload for the detail view.
+  // Rows are sorted by 30m uptime (best first), then latency, then name.
+  summarize(data) {
+    const d = data && typeof data === 'object' && !Array.isArray(data) ? data : {};
+    const raw = Array.isArray(data) ? data : (Array.isArray(d.endpoints) ? d.endpoints : []);
+    const rows = raw.map((e) => {
+      const ep = e && typeof e === 'object' ? e : {};
+      const p50 = (x) => (x && typeof x === 'object' ? x.p50 : null);
+      const pricing = ep.pricing && typeof ep.pricing === 'object' ? ep.pricing : {};
+      const uptime = (k) => {
+        const n = Number(ep[k]);
+        return ep[k] != null && Number.isFinite(n) && n >= 0 ? n : null;
+      };
+      return {
+        name: String(ep.name || 'unknown'),
+        uptime5m: uptime('uptime_last_5m'),
+        uptime30m: uptime('uptime_last_30m'),
+        uptime1d: uptime('uptime_last_1d'),
+        uptime5mLabel: EndpointLib.fmtUptime(ep.uptime_last_5m),
+        uptime30mLabel: EndpointLib.fmtUptime(ep.uptime_last_30m),
+        uptime1dLabel: EndpointLib.fmtUptime(ep.uptime_last_1d),
+        latency: p50(ep.latency_last_30m),
+        latencyLabel: EndpointLib.fmtLatency(p50(ep.latency_last_30m)),
+        throughput: p50(ep.throughput_last_30m),
+        throughputLabel: EndpointLib.fmtThroughput(p50(ep.throughput_last_30m)),
+        quantization: ep.quantization == null ? '' : String(ep.quantization),
+        quantizationLabel: ep.quantization == null || ep.quantization === '' ? '—' : String(ep.quantization),
+        contextLength: ep.context_length == null ? null : Number(ep.context_length),
+        contextLabel: FormatLib.ctxLabel(ep.context_length) || '—',
+        maxCompletionTokens: ep.max_completion_tokens == null ? null : Number(ep.max_completion_tokens),
+        maxTokensLabel: FormatLib.compactNum(ep.max_completion_tokens),
+        priceLabel: ModelLib.priceLabel(pricing),
+        supportedParameters: Array.isArray(ep.supported_parameters) ? ep.supported_parameters.slice() : [],
+      };
+    });
+    const score = (r) => (r.uptime30m == null ? -1 : (r.uptime30m <= 1 ? r.uptime30m * 100 : r.uptime30m));
+    rows.sort((a, b) => {
+      const sa = score(a), sb = score(b);
+      if (sa !== sb) return sb - sa;
+      const la = a.latency == null || !Number.isFinite(Number(a.latency)) ? Infinity : Number(a.latency);
+      const lb = b.latency == null || !Number.isFinite(Number(b.latency)) ? Infinity : Number(b.latency);
+      if (la !== lb) return la - lb;
+      return a.name.localeCompare(b.name);
+    });
+    return {
+      id: d.id == null ? '' : String(d.id),
+      name: d.name == null ? '' : String(d.name),
+      count: rows.length,
+      endpoints: rows,
+    };
+  },
+};
+
 const FormatLib = {
   money(v, digits) {
     if (v == null || v === '') return '—';
@@ -1057,6 +1145,7 @@ globalThis.UtilLib = UtilLib;
 globalThis.ChatLib = ChatLib;
 globalThis.ImageLib = ImageLib;
 globalThis.FormatLib = FormatLib;
+globalThis.EndpointLib = EndpointLib;
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, A11yLib, ChatLib, StreamLib, RateLib, UtilLib, ImageLib, FormatLib };
+  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, A11yLib, ChatLib, StreamLib, RateLib, UtilLib, ImageLib, FormatLib, EndpointLib };
 }

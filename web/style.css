@@ -343,6 +343,9 @@ main {
   cursor: pointer;
 }
 .star.on { color: #b45309; }
+.star.info { width: 32px; font-size: 14px; color: var(--muted); }
+.row-actions { display: flex; align-items: center; gap: 2px; flex: none; }
+.endpoint-card { cursor: default; }
 .row { cursor: pointer; }
 
 footer {

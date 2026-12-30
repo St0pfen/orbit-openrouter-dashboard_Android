@@ -135,6 +135,78 @@ pub fn trim_generation(v: &Value) -> Value {
     })
 }
 
+fn encode_segment(v: &str) -> String {
+    v.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// Upstream path for GET /models/{author}/{slug}/endpoints. Strips a trailing
+/// `:variant` suffix; returns None unless the id is a valid `author/slug`.
+pub fn endpoint_path(model: &str) -> Option<String> {
+    let base = model.trim().split(':').next().unwrap_or("");
+    let mut parts = base.split('/');
+    let author = parts.next().unwrap_or("");
+    let slug = parts.next().unwrap_or("");
+    if author.is_empty() || slug.is_empty() || parts.next().is_some() {
+        return None;
+    }
+    let valid = |s: &str| {
+        s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~'))
+    };
+    if !valid(author) || !valid(slug) {
+        return None;
+    }
+    Some(format!(
+        "/models/{}/{}/endpoints",
+        encode_segment(author),
+        encode_segment(slug)
+    ))
+}
+
+/// Provider endpoint list for one model from GET /models/{author}/{slug}/endpoints,
+/// reduced to the fields the model detail view shows.
+pub fn trim_endpoints(v: &Value) -> Value {
+    let d = &v["data"];
+    let endpoints: Vec<Value> = d["endpoints"]
+        .as_array()
+        .map(|eps| {
+            eps.iter()
+                .map(|e| {
+                    json!({
+                        "name": e["name"],
+                        "uptime_last_5m": e["uptime_last_5m"],
+                        "uptime_last_30m": e["uptime_last_30m"],
+                        "uptime_last_1d": e["uptime_last_1d"],
+                        "latency_last_30m_p50": e["latency_last_30m"]["p50"],
+                        "throughput_last_30m_p50": e["throughput_last_30m"]["p50"],
+                        "quantization": e["quantization"],
+                        "context_length": e["context_length"],
+                        "max_completion_tokens": e["max_completion_tokens"],
+                        "supported_parameters": e["supported_parameters"].as_array().cloned().unwrap_or_default(),
+                        "pricing": {
+                            "prompt": price(e, "prompt"),
+                            "completion": price(e, "completion"),
+                            "request": price(e, "request"),
+                        },
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    json!({
+        "id": d["id"],
+        "name": d["name"],
+        "endpoints": endpoints,
+    })
+}
+
 /// Parses one SSE line from an OpenRouter chat completion stream. Returns zero
 /// or more events: a chunk may carry delta content together with finish_reason.
 pub fn parse_event(line: &str) -> Vec<SseEvent> {
@@ -447,6 +519,77 @@ mod tests {
         assert_eq!(out[2]["request"], json!(-1.0));
         assert_eq!(out[3]["prompt"], json!(0.0));
         assert_eq!(out[3]["request"], json!(0.0));
+    }
+
+    #[test]
+    fn endpoint_path_strips_variant_and_rejects_bad_ids() {
+        assert_eq!(
+            endpoint_path("m/one").as_deref(),
+            Some("/models/m/one/endpoints")
+        );
+        assert_eq!(
+            endpoint_path("deepseek/deepseek-v4.1-flash:free").as_deref(),
+            Some("/models/deepseek/deepseek-v4.1-flash/endpoints")
+        );
+        assert_eq!(
+            endpoint_path("m/one:online").as_deref(),
+            Some("/models/m/one/endpoints")
+        );
+        for bad in ["", "m", "m/", "/one", "a/b/c", "a b/c", "m/one:"] {
+            if bad == "m/one:" {
+                // Stripping the empty variant still leaves a valid id.
+                assert_eq!(endpoint_path(bad).as_deref(), Some("/models/m/one/endpoints"));
+            } else {
+                assert_eq!(endpoint_path(bad), None, "{bad:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn trims_endpoints_to_summary_fields() {
+        let upstream = json!({"data": {
+            "id": "m/one",
+            "name": "Model One",
+            "endpoints": [{
+                "name": "Provider One",
+                "provider_name": "provider_one",
+                "context_length": 128000,
+                "quantization": "fp8",
+                "max_completion_tokens": 8192,
+                "uptime_last_5m": 99.1,
+                "uptime_last_30m": 98.7,
+                "uptime_last_1d": 99.9,
+                "latency_last_30m": {"p50": 1.2, "p95": 4.0},
+                "throughput_last_30m": {"p50": 45.0, "p95": 80.0},
+                "supported_parameters": ["temperature", "tools"],
+                "pricing": {"prompt": "0.000001", "completion": "0.000002", "request": "0", "image": "0"},
+                "stats": {"ignored": true}
+            }]
+        }});
+        assert_eq!(
+            trim_endpoints(&upstream),
+            json!({
+                "id": "m/one",
+                "name": "Model One",
+                "endpoints": [{
+                    "name": "Provider One",
+                    "uptime_last_5m": 99.1,
+                    "uptime_last_30m": 98.7,
+                    "uptime_last_1d": 99.9,
+                    "latency_last_30m_p50": 1.2,
+                    "throughput_last_30m_p50": 45.0,
+                    "quantization": "fp8",
+                    "context_length": 128000,
+                    "max_completion_tokens": 8192,
+                    "supported_parameters": ["temperature", "tools"],
+                    "pricing": {"prompt": 0.000001, "completion": 0.000002, "request": 0.0}
+                }]
+            })
+        );
+        assert_eq!(
+            trim_endpoints(&json!({})),
+            json!({"id": null, "name": null, "endpoints": []})
+        );
     }
 
     #[test]
