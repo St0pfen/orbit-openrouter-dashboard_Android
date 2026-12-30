@@ -46,8 +46,9 @@ pub fn error_message(status: u16, body: &str) -> String {
 }
 
 /// Consumes upstream SSE byte chunks, emitting mapped events. Checks `cancelled`
-/// between chunks and lines so Stop stops the upstream read promptly. Always
-/// emits exactly one `Done`, even after cancellation or an error.
+/// between chunks and lines so Stop stops the upstream read promptly. Stops at
+/// `[DONE]` without waiting for EOF; a silent EOF without `[DONE]` or a
+/// `finish_reason` is reported as an error. Always emits exactly one `Done`.
 pub async fn pump<S, F>(chunks: S, cancelled: &AtomicBool, mut emit: F) -> Result<(), String>
 where
     S: futures_util::Stream<Item = Result<Vec<u8>, String>>,
@@ -56,7 +57,9 @@ where
     use futures_util::StreamExt;
     let mut chunks = Box::pin(chunks);
     let mut buf: Vec<u8> = Vec::new();
-    while let Some(chunk) = chunks.next().await {
+    let mut finished = false;
+    let mut done = false;
+    'outer: while let Some(chunk) = chunks.next().await {
         if cancelled.load(Ordering::Relaxed) {
             break;
         }
@@ -64,27 +67,64 @@ where
             Ok(bytes) => buf.extend_from_slice(&bytes),
             Err(message) => {
                 emit(StreamEvent::Error { message })?;
+                finished = true;
                 break;
             }
         }
         while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
             let line = String::from_utf8_lossy(&buf[..pos]).into_owned();
             buf.drain(..=pos);
-            if let Some(ev) = map_event(parse_event(&line)) {
-                emit(ev)?;
+            for ev in parse_event(&line) {
+                let is_finish = matches!(ev, SseEvent::Finish { .. });
+                let is_done = matches!(ev, SseEvent::Done);
+                if let Some(mapped) = map_event(ev) {
+                    emit(mapped)?;
+                }
+                if is_finish {
+                    finished = true;
+                }
+                if is_done {
+                    if !done {
+                        emit(StreamEvent::Done)?;
+                        done = true;
+                    }
+                    break 'outer;
+                }
             }
             if cancelled.load(Ordering::Relaxed) {
                 break;
             }
         }
     }
-    if !cancelled.load(Ordering::Relaxed) && !buf.is_empty() {
+    if !cancelled.load(Ordering::Relaxed) && !done && !buf.is_empty() {
         let line = String::from_utf8_lossy(&buf).into_owned();
-        if let Some(ev) = map_event(parse_event(&line)) {
-            emit(ev)?;
+        for ev in parse_event(&line) {
+            let is_finish = matches!(ev, SseEvent::Finish { .. });
+            let is_done = matches!(ev, SseEvent::Done);
+            if let Some(mapped) = map_event(ev) {
+                emit(mapped)?;
+            }
+            if is_finish {
+                finished = true;
+            }
+            if is_done {
+                if !done {
+                    emit(StreamEvent::Done)?;
+                    done = true;
+                }
+                break;
+            }
         }
     }
-    emit(StreamEvent::Done)
+    if !done {
+        if !cancelled.load(Ordering::Relaxed) && !finished {
+            emit(StreamEvent::Error {
+                message: "stream ended unexpectedly".to_string(),
+            })?;
+        }
+        emit(StreamEvent::Done)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -205,7 +245,7 @@ mod tests {
     #[tokio::test]
     async fn pump_handles_split_chunks_and_multibyte() {
         let cancelled = AtomicBool::new(false);
-        let line = "data: {\"choices\":[{\"delta\":{\"content\":\"Grüße\"}}]}\n";
+        let line = "data: {\"choices\":[{\"delta\":{\"content\":\"Grüße\"}}]}\n\ndata: [DONE]\n";
         let bytes = line.as_bytes().to_vec();
         let events = collect(
             vec![Ok(bytes[..10].to_vec()), Ok(bytes[10..].to_vec())],
@@ -243,6 +283,79 @@ mod tests {
             events,
             vec![
                 json!({"type": "error", "message": "connection reset"}),
+                json!({"type": "done"}),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn done_stops_pump_immediately_without_reading_more() {
+        let cancelled = AtomicBool::new(false);
+        let events = collect(
+            vec![
+                Ok(b"data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\ndata: [DONE]\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n".to_vec()),
+                Err("should not be read after DONE".into()),
+            ],
+            &cancelled,
+        )
+        .await;
+        assert_eq!(
+            events,
+            vec![
+                json!({"type": "delta", "content": "Hi", "reasoning": "", "id": ""}),
+                json!({"type": "done"}),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn eof_without_done_or_finish_is_an_error() {
+        let cancelled = AtomicBool::new(false);
+        let events = collect(
+            vec![Ok(b"data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n".to_vec())],
+            &cancelled,
+        )
+        .await;
+        assert_eq!(
+            events,
+            vec![
+                json!({"type": "delta", "content": "Hi", "reasoning": "", "id": ""}),
+                json!({"type": "error", "message": "stream ended unexpectedly"}),
+                json!({"type": "done"}),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn truncated_trailing_json_is_an_error() {
+        let cancelled = AtomicBool::new(false);
+        let events = collect(
+            vec![Ok(b"data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"tru".to_vec())],
+            &cancelled,
+        )
+        .await;
+        assert_eq!(
+            events,
+            vec![
+                json!({"type": "delta", "content": "Hi", "reasoning": "", "id": ""}),
+                json!({"type": "error", "message": "stream ended unexpectedly"}),
+                json!({"type": "done"}),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn eof_after_finish_reason_is_not_an_error() {
+        let cancelled = AtomicBool::new(false);
+        let events = collect(
+            vec![Ok(b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"total_tokens\":7}}\n".to_vec())],
+            &cancelled,
+        )
+        .await;
+        assert_eq!(
+            events,
+            vec![
+                json!({"type": "finish", "finish_reason": "stop", "usage": {"total_tokens": 7}}),
                 json!({"type": "done"}),
             ]
         );

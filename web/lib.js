@@ -317,10 +317,36 @@ const LogLib = {
   },
 };
 
+const SseLib = {
+  // Parses one SSE line from a preview chat stream. Pure; returns null for
+  // ignorable lines, malformed/truncated JSON, or `[DONE]` without payload.
+  parseLine(line) {
+    if (typeof line !== 'string' || !line.startsWith('data:')) return null;
+    const p = line.slice(5).trim();
+    if (!p) return null;
+    if (p === '[DONE]') return { type: 'done' };
+    let ev;
+    try { ev = JSON.parse(p); } catch { return null; }
+    if (!ev || typeof ev !== 'object') return null;
+    if (ev.error != null) {
+      const hasDetail = ev.error && (ev.error.message != null || ev.error.code != null);
+      if (hasDetail) return { type: 'error', message: ev.error.message || String(ev.error) };
+    }
+    const choice = ev.choices && ev.choices[0];
+    if (!choice) return null;
+    const d = choice.delta || {};
+    const out = { type: 'delta', id: ev.id || '', content: d.content || '', reasoning: d.reasoning || '' };
+    if (choice.finish_reason != null) out.finish_reason = choice.finish_reason;
+    if (ev.usage) out.usage = ev.usage;
+    return out;
+  },
+};
+
 globalThis.MDLib = MDLib;
 globalThis.ModelLib = ModelLib;
 globalThis.ActivityLib = ActivityLib;
 globalThis.LogLib = LogLib;
+globalThis.SseLib = SseLib;
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { MDLib, ModelLib, ActivityLib, LogLib };
+  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, SseLib };
 }

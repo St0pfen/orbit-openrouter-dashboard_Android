@@ -121,42 +121,51 @@ pub fn trim_generation(v: &Value) -> Value {
     })
 }
 
-/// Parses one SSE line from an OpenRouter chat completion stream.
-pub fn parse_event(line: &str) -> SseEvent {
+/// Parses one SSE line from an OpenRouter chat completion stream. Returns zero
+/// or more events: a chunk may carry delta content together with finish_reason.
+pub fn parse_event(line: &str) -> Vec<SseEvent> {
     let Some(rest) = line.strip_prefix("data:") else {
-        return SseEvent::Ignore;
+        return vec![SseEvent::Ignore];
     };
     let payload = rest.trim();
     if payload == "[DONE]" {
-        return SseEvent::Done;
+        return vec![SseEvent::Done];
     }
     let Ok(v) = serde_json::from_str::<Value>(payload) else {
-        return SseEvent::Ignore;
+        return vec![SseEvent::Ignore];
     };
-    if let Some(err) = v.get("error") {
-        let msg = err["message"]
-            .as_str()
-            .map(String::from)
-            .unwrap_or_else(|| err.to_string());
-        return SseEvent::Error(msg);
+    if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+        let has_detail = err["message"].as_str().is_some() || !err["code"].is_null();
+        if has_detail {
+            let msg = err["message"]
+                .as_str()
+                .map(String::from)
+                .unwrap_or_else(|| err.to_string());
+            return vec![SseEvent::Error(msg)];
+        }
     }
     let Some(choice) = v["choices"].get(0) else {
-        return SseEvent::Ignore;
+        return vec![SseEvent::Ignore];
     };
-    if let Some(reason) = choice["finish_reason"].as_str() {
-        return SseEvent::Finish {
-            finish_reason: reason.to_string(),
-            usage: v["usage"].clone(),
-        };
-    }
     let delta = &choice["delta"];
     let content = delta["content"].as_str().unwrap_or("").to_string();
     let reasoning = delta["reasoning"].as_str().unwrap_or("").to_string();
-    if content.is_empty() && reasoning.is_empty() {
-        return SseEvent::Ignore;
-    }
     let id = v["id"].as_str().unwrap_or("").to_string();
-    SseEvent::Delta { content, reasoning, id }
+    if let Some(reason) = choice["finish_reason"].as_str() {
+        let mut events = Vec::new();
+        if !content.is_empty() || !reasoning.is_empty() {
+            events.push(SseEvent::Delta { content, reasoning, id });
+        }
+        events.push(SseEvent::Finish {
+            finish_reason: reason.to_string(),
+            usage: v["usage"].clone(),
+        });
+        return events;
+    }
+    if content.is_empty() && reasoning.is_empty() {
+        return vec![SseEvent::Ignore];
+    }
+    vec![SseEvent::Delta { content, reasoning, id }]
 }
 
 #[cfg(test)]
@@ -295,31 +304,63 @@ mod tests {
     fn parses_sse_events() {
         assert_eq!(
             parse_event("data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}"),
-            SseEvent::Delta { content: "Hi".into(), reasoning: String::new(), id: String::new() }
+            vec![SseEvent::Delta { content: "Hi".into(), reasoning: String::new(), id: String::new() }]
         );
         assert_eq!(
             parse_event("data: {\"id\":\"gen-abc\",\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}"),
-            SseEvent::Delta { content: "Hi".into(), reasoning: String::new(), id: "gen-abc".into() }
+            vec![SseEvent::Delta { content: "Hi".into(), reasoning: String::new(), id: "gen-abc".into() }]
         );
         assert_eq!(
             parse_event("data: {\"choices\":[{\"delta\":{\"content\":\"\",\"reasoning\":\"think\"}}]}"),
-            SseEvent::Delta { content: String::new(), reasoning: "think".into(), id: String::new() }
+            vec![SseEvent::Delta { content: String::new(), reasoning: "think".into(), id: String::new() }]
         );
         assert_eq!(
             parse_event(
                 "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7,\"cost\":0.0001}}"
             ),
-            SseEvent::Finish {
+            vec![SseEvent::Finish {
                 finish_reason: "stop".into(),
                 usage: json!({"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7, "cost": 0.0001})
-            }
+            }]
         );
-        assert_eq!(parse_event("data: [DONE]"), SseEvent::Done);
+        assert_eq!(parse_event("data: [DONE]"), vec![SseEvent::Done]);
         assert_eq!(
             parse_event("data: {\"error\":{\"message\":\"boom\",\"code\":500}}"),
-            SseEvent::Error("boom".into())
+            vec![SseEvent::Error("boom".into())]
         );
-        assert_eq!(parse_event(""), SseEvent::Ignore);
-        assert_eq!(parse_event(": keep-alive"), SseEvent::Ignore);
+        assert_eq!(parse_event(""), vec![SseEvent::Ignore]);
+        assert_eq!(parse_event(": keep-alive"), vec![SseEvent::Ignore]);
+    }
+
+    #[test]
+    fn finish_chunk_with_content_emits_delta_and_finish() {
+        assert_eq!(
+            parse_event(
+                "data: {\"id\":\"gen-1\",\"choices\":[{\"delta\":{\"content\":\"Hi\",\"reasoning\":\"why\"},\"finish_reason\":\"stop\"}],\"usage\":{\"total_tokens\":7}}"
+            ),
+            vec![
+                SseEvent::Delta {
+                    content: "Hi".into(),
+                    reasoning: "why".into(),
+                    id: "gen-1".into()
+                },
+                SseEvent::Finish {
+                    finish_reason: "stop".into(),
+                    usage: json!({"total_tokens": 7})
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn null_error_is_not_an_error() {
+        assert_eq!(
+            parse_event("data: {\"error\":null,\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}"),
+            vec![SseEvent::Delta { content: "Hi".into(), reasoning: String::new(), id: String::new() }]
+        );
+        assert_eq!(
+            parse_event("data: {\"error\":{\"message\":\"boom\",\"code\":500}}"),
+            vec![SseEvent::Error("boom".into())]
+        );
     }
 }
