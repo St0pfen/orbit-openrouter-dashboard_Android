@@ -13,6 +13,8 @@ let streamSeq = 0, activeStream = 0, cancelStream = null, activeLog = null;
 let keyFetchedAt = 0, keyRetryAt = 0, keyAttempt = 0, keyInFlight = null;
 const KEY_TTL_MS = 30000;
 let activityDays = 30, activityModel = '', lastActivityRows = null, activityFetchedAt = null;
+let activitySeq = 0, activityError = null;
+const ACTIVITY_TTL_MS = 5 * 60 * 1000;
 let meta = MetaLib.initialMeta(typeof navigator === 'undefined' ? true : navigator.onLine !== false);
 const TAURI = !!(window.__TAURI__ && window.__TAURI__.core);
 const invoke = TAURI ? window.__TAURI__.core.invoke : null;
@@ -369,7 +371,6 @@ function openSheet(title, mode) {
   search.setAttribute('aria-label', mode === 'logs' ? 'Search logs' : 'Search models');
   search.value = '';
   debouncedSearch.cancel();
-  if (mode === 'activity') lastActivityRows = null;
   fillSheet();
   if (!sheet.open) sheet.showModal();
   const titleEl = $('#sheetTitle');
@@ -632,46 +633,69 @@ function renderMgmtForm(body) {
   body.append(form, note);
 }
 
-async function renderActivity(body) {
-  if (lastActivityRows === null) {
+async function renderActivity(body, force) {
+  const hasCache = lastActivityRows !== null;
+  const stale = ActivityLib.needsRefresh(
+    activityFetchedAt ? activityFetchedAt.getTime() : null,
+    Date.now(),
+    ACTIVITY_TTL_MS
+  );
+  if (hasCache && !force && !stale) {
+    paintActivity(body);
+    return;
+  }
+  if (hasCache) {
+    // Keep showing the cached data while refreshing in the background.
+    paintActivity(body);
+  } else {
     body.innerHTML = '';
     body.append(div('sheet-note', 'Loading…'));
-    try {
-      if (TAURI && !(await invoke('has_mgmt_key'))) {
-        if (sheetMode !== 'activity') return;
-        body.innerHTML = '';
-        renderMgmtForm(body);
-        return;
-      }
-      let rows;
-      if (TAURI) {
-        rows = await invoke('activity');
-      } else {
-        const r = await fetch('/api/activity', { headers: hdr() });
-        if (!r.ok) {
-          let j = {};
-          try { j = await r.json(); } catch {}
-          if (r.status === 400 && j.error === 'no management key') {
-            if (sheetMode !== 'activity') return;
-            body.innerHTML = '';
-            renderMgmtForm(body);
-            return;
-          }
-          throw new Error((j.error && j.error.message) || (typeof j.error === 'string' ? j.error : '') || ('HTTP ' + r.status));
-        }
-        rows = await r.json();
-      }
-      if (sheetMode !== 'activity') return;
-      lastActivityRows = Array.isArray(rows) ? rows : [];
-      activityFetchedAt = new Date();
-    } catch (e) {
-      if (sheetMode !== 'activity') return;
+  }
+  const seq = ++activitySeq;
+  try {
+    if (TAURI && !(await invoke('has_mgmt_key'))) {
+      if (seq !== activitySeq || sheetMode !== 'activity') return;
+      if (hasCache) return;
       body.innerHTML = '';
-      body.append(errNote(String((e && e.message) || e)));
+      renderMgmtForm(body);
       return;
     }
+    let rows;
+    if (TAURI) {
+      rows = await invoke('activity');
+    } else {
+      const r = await fetch('/api/activity', { headers: hdr() });
+      if (!r.ok) {
+        let j = {};
+        try { j = await r.json(); } catch {}
+        if (r.status === 400 && j.error === 'no management key') {
+          if (seq !== activitySeq || sheetMode !== 'activity') return;
+          if (hasCache) return;
+          body.innerHTML = '';
+          renderMgmtForm(body);
+          return;
+        }
+        throw new Error((j.error && j.error.message) || (typeof j.error === 'string' ? j.error : '') || ('HTTP ' + r.status));
+      }
+      rows = await r.json();
+    }
+    if (seq !== activitySeq || sheetMode !== 'activity') return;
+    lastActivityRows = Array.isArray(rows) ? rows : [];
+    activityFetchedAt = new Date();
+    activityError = null;
+    paintActivity(body);
+  } catch (e) {
+    if (seq !== activitySeq || sheetMode !== 'activity') return;
+    const msg = String((e && e.message) || e);
+    activityError = msg;
+    if (lastActivityRows !== null) {
+      // Refresh failed: keep the previously loaded rows and show the error.
+      paintActivity(body);
+    } else {
+      body.innerHTML = '';
+      body.append(div('sheet-note err', msg));
+    }
   }
-  paintActivity(body);
 }
 
 function paintActivity(body) {
@@ -701,7 +725,7 @@ function paintActivity(body) {
   const refresh = document.createElement('button');
   refresh.className = 'chip refresh-btn';
   refresh.textContent = 'Refresh';
-  refresh.onclick = () => { lastActivityRows = null; renderActivity(body); };
+  refresh.onclick = () => { renderActivity(body, true); };
   toolbar.append(refresh);
   const modelInput = document.createElement('input');
   modelInput.type = 'search';
@@ -716,6 +740,8 @@ function paintActivity(body) {
     const p = (n) => String(n).padStart(2, '0');
     body.append(div('activity-updated', 'Updated ' + p(activityFetchedAt.getHours()) + ':' + p(activityFetchedAt.getMinutes())));
   }
+  if (activityError) body.append(div('sheet-note err', activityError));
+  body.append(div('sheet-note', 'Activity covers completed UTC days — today (UTC) may still be missing.'));
   body.append(modelInput, list);
   paintActivityList(list);
 }

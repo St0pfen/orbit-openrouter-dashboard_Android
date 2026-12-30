@@ -160,6 +160,7 @@ test('filterModels: combined query and filter', () => {
 
 // ---- ActivityLib.aggregate ----
 
+const TODAY = '2026-12-30';
 const actRows = [
   { date: '2026-12-28', model: 'B/beta', provider_name: 'p', requests: 2, prompt_tokens: 100, completion_tokens: 50, usage: 0.01 },
   { date: '2026-12-28', model: 'A/alpha', provider_name: 'p', requests: 1, prompt_tokens: 10, completion_tokens: 5, usage: 0.001 },
@@ -167,49 +168,135 @@ const actRows = [
   { date: '2026-12-20', model: 'A/alpha', provider_name: 'p', requests: 1, prompt_tokens: 1000, completion_tokens: 0, usage: 0.1 },
 ];
 
+const utcDay = (offsetDays) => {
+  const now = new Date();
+  const ms = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()) + offsetDays * 86400000;
+  const d = new Date(ms);
+  const p = (n) => String(n).padStart(2, '0');
+  return d.getUTCFullYear() + '-' + p(d.getUTCMonth() + 1) + '-' + p(d.getUTCDate());
+};
+const nonZeroDates = (res) => res.days.filter((d) => d.requests || d.tokens || d.usage).map((d) => d.date);
+
 test('aggregate: groups by date, newest first, models sorted by name', () => {
-  const res = ActivityLib.aggregate(actRows, { days: 30 });
-  assert.deepEqual(res.days.map((d) => d.date), ['2026-12-28', '2026-12-27', '2026-12-20']);
-  const first = res.days[0];
+  const res = ActivityLib.aggregate(actRows, { days: 30, today: TODAY });
+  assert.equal(res.days.length, 30);
+  assert.equal(res.days[0].date, '2026-12-30');
+  assert.equal(res.days[29].date, '2026-12-01');
+  assert.deepEqual(nonZeroDates(res), ['2026-12-28', '2026-12-27', '2026-12-20']);
+  const first = res.days.find((d) => d.date === '2026-12-28');
   assert.equal(first.requests, 3);
   assert.equal(first.tokens, 165);
   assert.ok(Math.abs(first.usage - 0.011) < 1e-9);
   assert.deepEqual(first.models.map((r) => r.model), ['A/alpha', 'B/beta']);
-  assert.equal(res.days[1].requests, 3);
-  assert.equal(res.days[1].tokens, 300);
+  const second = res.days.find((d) => d.date === '2026-12-27');
+  assert.equal(second.requests, 3);
+  assert.equal(second.tokens, 300);
 });
 
 test('aggregate: total sums requests, tokens and usage', () => {
-  const res = ActivityLib.aggregate(actRows, { days: 30 });
+  const res = ActivityLib.aggregate(actRows, { days: 30, today: TODAY });
   assert.deepEqual({ requests: res.total.requests, tokens: res.total.tokens }, { requests: 7, tokens: 1465 });
   assert.ok(Math.abs(res.total.usage - 0.131) < 1e-9);
 });
 
-test('aggregate: default window is 30 days from the newest row date', () => {
-  const res = ActivityLib.aggregate(actRows, {});
-  assert.deepEqual(res.days.map((d) => d.date), ['2026-12-28', '2026-12-27', '2026-12-20']);
+test('aggregate: default window is 30 days ending at today (UTC)', () => {
+  const rows = [
+    { date: utcDay(0), model: 'm', requests: 1, prompt_tokens: 2, completion_tokens: 3, usage: 0.01 },
+    { date: utcDay(-2), model: 'm', requests: 1, prompt_tokens: 2, completion_tokens: 3, usage: 0.01 },
+    { date: utcDay(-29), model: 'm', requests: 1, prompt_tokens: 2, completion_tokens: 3, usage: 0.01 },
+    { date: utcDay(-30), model: 'm', requests: 1, prompt_tokens: 2, completion_tokens: 3, usage: 0.01 },
+  ];
+  const res = ActivityLib.aggregate(rows, {});
+  assert.equal(res.days.length, 30);
+  assert.equal(res.days[0].date, utcDay(0));
+  assert.equal(res.days[29].date, utcDay(-29));
+  assert.deepEqual(nonZeroDates(res), [utcDay(0), utcDay(-2), utcDay(-29)]);
+  assert.equal(res.total.requests, 3);
 });
 
-test('aggregate: 7-day window is relative to the newest row date, not the wall clock', () => {
+test('aggregate: window is anchored to today UTC, not the newest row date', () => {
   const old = [
     { date: '2020-01-10', model: 'm', requests: 1, prompt_tokens: 1, completion_tokens: 1, usage: 0.5 },
     { date: '2020-01-04', model: 'm', requests: 1, prompt_tokens: 1, completion_tokens: 1, usage: 0.5 },
     { date: '2020-01-03', model: 'm', requests: 1, prompt_tokens: 1, completion_tokens: 1, usage: 0.5 },
   ];
-  const res = ActivityLib.aggregate(old, { days: 7 });
+  const res = ActivityLib.aggregate(old, { days: 7, today: '2020-01-10' });
   // window 2020-01-04 .. 2020-01-10 inclusive: 2020-01-03 is outside
-  assert.deepEqual(res.days.map((d) => d.date), ['2020-01-10', '2020-01-04']);
+  assert.equal(res.days.length, 7);
+  assert.equal(res.days[0].date, '2020-01-10');
+  assert.equal(res.days[6].date, '2020-01-04');
+  assert.deepEqual(nonZeroDates(res), ['2020-01-10', '2020-01-04']);
   assert.equal(res.total.requests, 2);
   assert.equal(res.total.tokens, 4);
 });
 
+test('aggregate: 7-day window drops rows older than 7 days before today UTC', () => {
+  const res = ActivityLib.aggregate(actRows, { days: 7, today: TODAY });
+  assert.equal(res.days.length, 7);
+  assert.equal(res.days[0].date, '2026-12-30');
+  assert.equal(res.days[6].date, '2026-12-24');
+  assert.deepEqual(nonZeroDates(res), ['2026-12-28', '2026-12-27']);
+  assert.equal(res.total.requests, 6);
+  assert.equal(res.total.tokens, 465);
+});
+
+test('aggregate: 14-day window includes 2026-12-20 and starts 13 days back', () => {
+  const res = ActivityLib.aggregate(actRows, { days: 14, today: TODAY });
+  assert.equal(res.days.length, 14);
+  assert.equal(res.days[0].date, '2026-12-30');
+  assert.equal(res.days[13].date, '2026-12-17');
+  assert.deepEqual(nonZeroDates(res), ['2026-12-28', '2026-12-27', '2026-12-20']);
+});
+
+test('aggregate: missing days in the window are filled with zero entries', () => {
+  const rows = [{ date: '2026-12-28', model: 'm/one', requests: 2, prompt_tokens: 10, completion_tokens: 5, usage: 0.02 }];
+  const res = ActivityLib.aggregate(rows, { days: 7, today: TODAY });
+  assert.equal(res.days.length, 7);
+  for (const date of ['2026-12-30', '2026-12-29', '2026-12-27', '2026-12-26', '2026-12-25', '2026-12-24']) {
+    const d = res.days.find((x) => x.date === date);
+    assert.ok(d, 'missing filled day ' + date);
+    assert.deepEqual(
+      { requests: d.requests, tokens: d.tokens, usage: d.usage, prompt_tokens: d.prompt_tokens, completion_tokens: d.completion_tokens, models: d.models },
+      { requests: 0, tokens: 0, usage: 0, prompt_tokens: 0, completion_tokens: 0, models: [] }
+    );
+  }
+  const day = res.days.find((x) => x.date === '2026-12-28');
+  assert.equal(day.requests, 2);
+  assert.equal(day.tokens, 15);
+});
+
+test('aggregate: today may be accepted as a Date object in UTC', () => {
+  const res = ActivityLib.aggregate(actRows, { days: 7, today: new Date('2026-12-30T23:59:59Z') });
+  assert.equal(res.days[0].date, '2026-12-30');
+  assert.equal(res.days.length, 7);
+});
+
+test('aggregate: rows after today UTC are ignored', () => {
+  const rows = [
+    { date: '2027-01-02', model: 'm', requests: 9, prompt_tokens: 9, completion_tokens: 9, usage: 9 },
+    { date: '2026-12-28', model: 'm', requests: 1, prompt_tokens: 2, completion_tokens: 3, usage: 0.01 },
+  ];
+  const res = ActivityLib.aggregate(rows, { days: 30, today: TODAY });
+  assert.deepEqual(nonZeroDates(res), ['2026-12-28']);
+  assert.equal(res.total.requests, 1);
+});
+
+test('aggregate: rows outside the window yield no days and zero totals', () => {
+  const rows = [{ date: '2020-01-01', model: 'm', requests: 9, prompt_tokens: 9, completion_tokens: 9, usage: 9 }];
+  const res = ActivityLib.aggregate(rows, { days: 7, today: TODAY });
+  assert.deepEqual(res.days, []);
+  assert.equal(res.total.requests, 0);
+  assert.deepEqual(res.byModel, []);
+});
+
 test('aggregate: model filter is a case-insensitive substring on row.model', () => {
-  const res = ActivityLib.aggregate(actRows, { days: 30, model: 'ALP' });
-  assert.deepEqual(res.days.map((d) => d.date), ['2026-12-28', '2026-12-27', '2026-12-20']);
+  const res = ActivityLib.aggregate(actRows, { days: 30, today: TODAY, model: 'ALP' });
+  assert.deepEqual(nonZeroDates(res), ['2026-12-28', '2026-12-27', '2026-12-20']);
   assert.ok(res.days.every((d) => d.models.every((r) => r.model === 'A/alpha')));
   assert.equal(res.total.requests, 5);
-  const beta = ActivityLib.aggregate(actRows, { days: 30, model: 'beta' });
-  assert.deepEqual(beta.days.map((d) => d.date), ['2026-12-28']);
+  const beta = ActivityLib.aggregate(actRows, { days: 30, today: TODAY, model: 'beta' });
+  assert.equal(beta.days.length, 30);
+  assert.deepEqual(nonZeroDates(beta), ['2026-12-28']);
   assert.equal(beta.total.requests, 2);
   assert.equal(beta.total.tokens, 150);
 });
@@ -221,9 +308,8 @@ test('aggregate: ignores rows without a valid YYYY-MM-DD date', () => {
     { date: undefined, model: 'm', requests: 9, prompt_tokens: 9, completion_tokens: 9, usage: 9 },
     { date: '2026-12-28', model: 'm', requests: 1, prompt_tokens: 2, completion_tokens: 3, usage: 0.01 },
   ];
-  const res = ActivityLib.aggregate(rows, { days: 30 });
-  assert.equal(res.days.length, 1);
-  assert.equal(res.days[0].date, '2026-12-28');
+  const res = ActivityLib.aggregate(rows, { days: 30, today: TODAY });
+  assert.deepEqual(nonZeroDates(res), ['2026-12-28']);
   assert.deepEqual(res.total.requests, 1);
   assert.equal(res.total.tokens, 5);
 });
@@ -240,7 +326,7 @@ test('aggregate: empty or non-array input gives zero totals', () => {
 });
 
 test('aggregate v2: total includes prompt, completion tokens and avg', () => {
-  const res = ActivityLib.aggregate(actRows, { days: 30 });
+  const res = ActivityLib.aggregate(actRows, { days: 30, today: TODAY });
   assert.equal(res.total.prompt_tokens, 1310);
   assert.equal(res.total.completion_tokens, 155);
   assert.ok(Math.abs(res.total.avg - 0.131 / 7) < 1e-9);
@@ -248,17 +334,20 @@ test('aggregate v2: total includes prompt, completion tokens and avg', () => {
 });
 
 test('aggregate v2: days carry prompt and completion token sums', () => {
-  const res = ActivityLib.aggregate(actRows, { days: 30 });
-  assert.equal(res.days[0].prompt_tokens, 110);
-  assert.equal(res.days[0].completion_tokens, 55);
-  assert.equal(res.days[1].prompt_tokens, 200);
-  assert.equal(res.days[1].completion_tokens, 100);
-  assert.equal(res.days[2].prompt_tokens, 1000);
-  assert.equal(res.days[2].completion_tokens, 0);
+  const res = ActivityLib.aggregate(actRows, { days: 30, today: TODAY });
+  const d28 = res.days.find((d) => d.date === '2026-12-28');
+  const d27 = res.days.find((d) => d.date === '2026-12-27');
+  const d20 = res.days.find((d) => d.date === '2026-12-20');
+  assert.equal(d28.prompt_tokens, 110);
+  assert.equal(d28.completion_tokens, 55);
+  assert.equal(d27.prompt_tokens, 200);
+  assert.equal(d27.completion_tokens, 100);
+  assert.equal(d20.prompt_tokens, 1000);
+  assert.equal(d20.completion_tokens, 0);
 });
 
 test('aggregate v2: byModel sums per model sorted by usage desc then name', () => {
-  const res = ActivityLib.aggregate(actRows, { days: 30 });
+  const res = ActivityLib.aggregate(actRows, { days: 30, today: TODAY });
   assert.deepEqual(res.byModel.map((m) => m.model), ['A/alpha', 'B/beta']);
   const alpha = res.byModel[0];
   assert.equal(alpha.requests, 5);
@@ -271,7 +360,7 @@ test('aggregate v2: byModel sums per model sorted by usage desc then name', () =
 });
 
 test('aggregate v2: byModel respects window and model filter', () => {
-  const res = ActivityLib.aggregate(actRows, { days: 7, model: 'alpha' });
+  const res = ActivityLib.aggregate(actRows, { days: 7, today: TODAY, model: 'alpha' });
   assert.deepEqual(res.byModel.map((m) => m.model), ['A/alpha']);
   assert.equal(res.byModel[0].requests, 4);
   assert.equal(res.byModel[0].tokens, 315);
@@ -283,7 +372,7 @@ test('aggregate v2: byModel puts missing model under (unknown)', () => {
     { date: '2026-12-28', model: null, requests: 1, prompt_tokens: 1, completion_tokens: 1, usage: 0.01 },
     { date: '2026-12-28', model: 'm/one', requests: 1, prompt_tokens: 1, completion_tokens: 0, usage: 0.02 },
   ];
-  const res = ActivityLib.aggregate(rows, { days: 30 });
+  const res = ActivityLib.aggregate(rows, { days: 30, today: TODAY });
   assert.deepEqual(res.byModel.map((m) => m.model), ['(unknown)', 'm/one']);
   assert.equal(res.byModel[0].requests, 2);
   assert.equal(res.byModel[0].tokens, 7);
@@ -292,8 +381,22 @@ test('aggregate v2: byModel puts missing model under (unknown)', () => {
 
 test('aggregate v2: avg is zero when there are no requests', () => {
   const rows = [{ date: '2026-12-28', model: 'm', requests: 0, prompt_tokens: 1, completion_tokens: 2, usage: 0.01 }];
-  const res = ActivityLib.aggregate(rows, { days: 30 });
+  const res = ActivityLib.aggregate(rows, { days: 30, today: TODAY });
   assert.equal(res.total.avg, 0);
+});
+
+// ---- ActivityLib.needsRefresh ----
+
+test('needsRefresh: true without cache or invalid timestamp', () => {
+  assert.equal(ActivityLib.needsRefresh(null, 1000, 60000), true);
+  assert.equal(ActivityLib.needsRefresh(undefined, 1000, 60000), true);
+  assert.equal(ActivityLib.needsRefresh(NaN, 1000, 60000), true);
+});
+
+test('needsRefresh: false while cache is within TTL, true once TTL elapsed', () => {
+  assert.equal(ActivityLib.needsRefresh(1000, 1000 + 59999, 60000), false);
+  assert.equal(ActivityLib.needsRefresh(1000, 1000 + 60000, 60000), true);
+  assert.equal(ActivityLib.needsRefresh(1000, 1000 + 120000, 60000), true);
 });
 
 // ---- LogLib.filter ----
