@@ -6,7 +6,7 @@ import path from 'node:path';
 
 const require = createRequire(import.meta.url);
 const here = path.dirname(fileURLToPath(import.meta.url));
-const { A11yLib, ActivityLib, BackLib, BudgetLib, ChatLib, EndpointLib, FormatLib, FreeQuotaLib, ImageLib, LogLib, MDLib, MetaLib, ModelLib, OptionsLib, RateLib, SseLib, StorageLib, StreamLib, UsageLib, UtilLib } = require(path.join(here, '..', 'web', 'lib.js'));
+const { A11yLib, ActivityLib, BackLib, BudgetLib, ChatLib, EndpointLib, FormatLib, FreeQuotaLib, ImageLib, ShareLib, LogLib, MDLib, MetaLib, ModelLib, OptionsLib, RateLib, SseLib, StorageLib, StreamLib, UsageLib, UtilLib } = require(path.join(here, '..', 'web', 'lib.js'));
 
 // ---- MDLib.parse ----
 
@@ -2020,4 +2020,70 @@ test('parseLine: delta annotations are surfaced', () => {
   assert.deepEqual(ev.annotations, [
     { type: 'url_citation', url_citation: { url: 'https://example.com', title: 'Example' } },
   ]);
+});
+
+// ---- ShareLib ----
+
+const PNG_DATA_URL = 'data:image/png;base64,iVBORw0KGgo=';
+const JPEG_DATA_URL = 'data:image/jpeg;base64,/9j/4AAQ';
+
+test('share: text into empty composer', () => {
+  const res = ShareLib.applyShare({ text: '  hello world  ', images: [] }, { text: '', images: [] });
+  assert.equal(res.text, 'hello world');
+  assert.deepEqual(res.images, []);
+  assert.deepEqual(res.accepted, []);
+});
+
+test('share: text appends after existing composer text', () => {
+  const res = ShareLib.applyShare({ text: 'shared' }, { text: 'draft  ', images: [] });
+  assert.equal(res.text, 'draft\nshared');
+});
+
+test('share: blank text keeps composer unchanged', () => {
+  const res = ShareLib.applyShare({ text: '   ' }, { text: 'draft', images: [] });
+  assert.equal(res.text, 'draft');
+});
+
+test('share: accepts image data urls', () => {
+  const res = ShareLib.applyShare({ text: '', images: [PNG_DATA_URL, JPEG_DATA_URL] }, { text: '', images: [] });
+  assert.deepEqual(res.accepted, [PNG_DATA_URL, JPEG_DATA_URL]);
+  assert.deepEqual(res.images, [PNG_DATA_URL, JPEG_DATA_URL]);
+  assert.equal(res.rejected, 0);
+  assert.equal(res.skipped, 0);
+});
+
+test('share: rejects non-image and malformed data urls', () => {
+  const res = ShareLib.applyShare(
+    { images: ['https://example.com/a.png', 'data:text/plain;base64,aGk=', 'data:image/png;base64,', 'data:image/svg+xml;base64,AA==', 42] },
+    { images: [] }
+  );
+  assert.deepEqual(res.images, []);
+  assert.equal(res.rejected, 5);
+});
+
+test('share: respects remaining image quota', () => {
+  const res = ShareLib.applyShare(
+    { images: [PNG_DATA_URL, JPEG_DATA_URL, PNG_DATA_URL] },
+    { images: [PNG_DATA_URL] }
+  );
+  assert.equal(res.accepted.length, 3);
+  assert.equal(res.images.length, 4);
+  assert.equal(res.skipped, 0);
+  const full = ShareLib.applyShare({ images: [PNG_DATA_URL] }, { images: [PNG_DATA_URL, PNG_DATA_URL, PNG_DATA_URL, JPEG_DATA_URL] });
+  assert.equal(full.skipped, 1);
+  assert.equal(full.accepted.length, 0);
+  assert.equal(full.images.length, 4);
+});
+
+test('share: handles null payload and missing fields', () => {
+  const res = ShareLib.applyShare(null, { text: 'keep', images: [PNG_DATA_URL] });
+  assert.equal(res.text, 'keep');
+  assert.deepEqual(res.images, [PNG_DATA_URL]);
+  assert.equal(res.rejected, 0);
+});
+
+test('share: rejects oversized image data url', () => {
+  const huge = 'data:image/png;base64,' + 'A'.repeat(Math.ceil(ImageLib.MAX_BYTES / 3) * 4 + 2048);
+  assert.equal(ShareLib.isImageDataUrl(huge), false);
+  assert.equal(ShareLib.isImageDataUrl(PNG_DATA_URL), true);
 });
