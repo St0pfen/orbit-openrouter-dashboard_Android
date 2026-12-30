@@ -634,6 +634,7 @@ dialog::backdrop {
 .refresh-btn { margin-left: auto; }
 
 /* ---- logs additions ---- */
+.logs-tools { display: flex; flex-wrap: wrap; gap: 8px; padding: 8px 2px 4px; }
 .logs-sum {
   padding: 8px 10px 4px;
   font-size: 13px;
