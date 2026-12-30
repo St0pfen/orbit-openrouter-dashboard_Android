@@ -3,6 +3,58 @@ use openrouter_mobile::openrouter::{parse_event, SseEvent};
 use serde::Serialize;
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tokio::sync::Notify;
+
+/// Maximum time to wait for the next upstream chunk before aborting a stream.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Cancellation handle for one chat stream. Keeps an `AtomicBool` for cheap
+/// flag checks and pairs it with a `Notify` so cancelling wakes a pending
+/// `chunks.next().await` immediately.
+#[derive(Debug, Default)]
+pub struct CancelToken {
+    flag: AtomicBool,
+    notify: Notify,
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Token that starts out already cancelled.
+    pub fn from_flag(cancelled: bool) -> Self {
+        Self {
+            flag: AtomicBool::new(cancelled),
+            notify: Notify::new(),
+        }
+    }
+
+    pub fn cancel(&self) {
+        if !self.flag.swap(true, Ordering::AcqRel) {
+            self.notify.notify_waiters();
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+
+    /// Resolves as soon as `cancel()` is called or the flag is already set.
+    pub async fn cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
+}
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -45,10 +97,25 @@ pub fn error_message(status: u16, body: &str) -> String {
     }
 }
 
-/// Consumes upstream SSE byte chunks, emitting mapped events. Checks `cancelled`
-/// between chunks and lines so Stop stops the upstream read promptly. Always
-/// emits exactly one `Done`, even after cancellation or an error.
-pub async fn pump<S, F>(chunks: S, cancelled: &AtomicBool, mut emit: F) -> Result<(), String>
+/// Consumes upstream SSE byte chunks, emitting mapped events. Cancellation,
+/// idle timeout and incoming chunks race in a `tokio::select!`, so Stop and
+/// stalled upstreams return promptly even while `chunks.next()` is pending.
+/// Always emits exactly one `Done`, even after cancellation or an error.
+pub async fn pump<S, F>(chunks: S, cancel: &CancelToken, emit: F) -> Result<(), String>
+where
+    S: futures_util::Stream<Item = Result<Vec<u8>, String>>,
+    F: FnMut(StreamEvent) -> Result<(), String>,
+{
+    pump_with_idle(chunks, cancel, IDLE_TIMEOUT, emit).await
+}
+
+/// Same as [`pump`] with a custom idle timeout (used by tests).
+pub async fn pump_with_idle<S, F>(
+    chunks: S,
+    cancel: &CancelToken,
+    idle: Duration,
+    mut emit: F,
+) -> Result<(), String>
 where
     S: futures_util::Stream<Item = Result<Vec<u8>, String>>,
     F: FnMut(StreamEvent) -> Result<(), String>,
@@ -56,10 +123,22 @@ where
     use futures_util::StreamExt;
     let mut chunks = Box::pin(chunks);
     let mut buf: Vec<u8> = Vec::new();
-    while let Some(chunk) = chunks.next().await {
-        if cancelled.load(Ordering::Relaxed) {
+    let mut idle_timed_out = false;
+    loop {
+        if cancel.is_cancelled() {
             break;
         }
+        let next = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            next = chunks.next() => next,
+            _ = tokio::time::sleep(idle) => {
+                emit(StreamEvent::Error { message: "stream idle timeout".to_string() })?;
+                idle_timed_out = true;
+                break;
+            }
+        };
+        let Some(chunk) = next else { break };
         match chunk {
             Ok(bytes) => buf.extend_from_slice(&bytes),
             Err(message) => {
@@ -73,12 +152,12 @@ where
             if let Some(ev) = map_event(parse_event(&line)) {
                 emit(ev)?;
             }
-            if cancelled.load(Ordering::Relaxed) {
+            if cancel.is_cancelled() {
                 break;
             }
         }
     }
-    if !cancelled.load(Ordering::Relaxed) && !buf.is_empty() {
+    if !cancel.is_cancelled() && !idle_timed_out && !buf.is_empty() {
         let line = String::from_utf8_lossy(&buf).into_owned();
         if let Some(ev) = map_event(parse_event(&line)) {
             emit(ev)?;
@@ -92,9 +171,9 @@ mod tests {
     use super::*;
     use futures_util::stream;
     use serde_json::json;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
 
-    async fn collect(events: Vec<Result<Vec<u8>, String>>, cancelled: &AtomicBool) -> Vec<Value> {
+    async fn collect(events: Vec<Result<Vec<u8>, String>>, cancelled: &CancelToken) -> Vec<Value> {
         let mut out = Vec::new();
         pump(stream::iter(events), cancelled, |ev| {
             out.push(serde_json::to_value(&ev).unwrap());
@@ -158,7 +237,7 @@ mod tests {
 
     #[tokio::test]
     async fn pump_maps_stream_and_emits_one_done() {
-        let cancelled = AtomicBool::new(false);
+        let cancelled = CancelToken::new();
         let events = collect(
             vec![
                 Ok(b"data: {\"id\":\"gen-xyz\",\"choices\":[{\"delta\":{\"reasoning\":\"hmm\"}}]}\n\n".to_vec()),
@@ -182,7 +261,7 @@ mod tests {
 
     #[tokio::test]
     async fn pump_reports_mid_stream_error_chunk() {
-        let cancelled = AtomicBool::new(false);
+        let cancelled = CancelToken::new();
         let events = collect(
             vec![
                 Ok(b"data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n".to_vec()),
@@ -204,7 +283,7 @@ mod tests {
 
     #[tokio::test]
     async fn pump_handles_split_chunks_and_multibyte() {
-        let cancelled = AtomicBool::new(false);
+        let cancelled = CancelToken::new();
         let line = "data: {\"choices\":[{\"delta\":{\"content\":\"Grüße\"}}]}\n";
         let bytes = line.as_bytes().to_vec();
         let events = collect(
@@ -223,7 +302,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancel_flag_stops_the_loop_and_still_emits_done() {
-        let cancelled = AtomicBool::new(true);
+        let cancelled = CancelToken::from_flag(true);
         let events = collect(
             vec![
                 Ok(b"data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n".to_vec()),
@@ -237,7 +316,7 @@ mod tests {
 
     #[tokio::test]
     async fn upstream_read_error_becomes_error_event() {
-        let cancelled = AtomicBool::new(false);
+        let cancelled = CancelToken::new();
         let events = collect(vec![Err("connection reset".into())], &cancelled).await;
         assert_eq!(
             events,
@@ -246,5 +325,68 @@ mod tests {
                 json!({"type": "done"}),
             ]
         );
+    }
+    #[tokio::test]
+    async fn cancel_wakes_pending_stream_promptly_and_emits_one_done() {
+        let token = Arc::new(CancelToken::new());
+        let wake = token.clone();
+        let canceller = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            wake.cancel();
+        });
+        let chunks = stream::pending::<Result<Vec<u8>, String>>();
+        let mut out = Vec::new();
+        tokio::time::timeout(Duration::from_millis(500), pump(chunks, &token, |ev| {
+            out.push(serde_json::to_value(&ev).unwrap());
+            Ok(())
+        }))
+        .await
+        .expect("cancel must wake a pending stream")
+        .unwrap();
+        canceller.await.unwrap();
+        assert_eq!(out, vec![json!({"type": "done"})]);
+    }
+
+    #[tokio::test]
+    async fn idle_timeout_emits_error_and_done() {
+        let token = CancelToken::new();
+        let chunks = stream::pending::<Result<Vec<u8>, String>>();
+        let mut out = Vec::new();
+        pump_with_idle(chunks, &token, Duration::from_millis(30), |ev| {
+            out.push(serde_json::to_value(&ev).unwrap());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            out,
+            vec![
+                json!({"type": "error", "message": "stream idle timeout"}),
+                json!({"type": "done"}),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_timeout_resets_on_each_chunk() {
+        let token = CancelToken::new();
+        let chunks = stream::unfold(0u8, |n| async move {
+            if n >= 3 {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let line = b"data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n".to_vec();
+            Some((Ok(line), n + 1))
+        });
+        let mut out = Vec::new();
+        pump_with_idle(chunks, &token, Duration::from_millis(60), |ev| {
+            out.push(serde_json::to_value(&ev).unwrap());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(out.iter().all(|v| v["type"] != json!("error")), "no idle error expected: {out:?}");
+        assert_eq!(out.last(), Some(&json!({"type": "done"})));
+        assert_eq!(out.iter().filter(|v| v["type"] == json!("delta")).count(), 3);
     }
 }

@@ -215,16 +215,25 @@ async fn chat(State(st): State<AppState>, Json(req): Json<ChatRequest>) -> Respo
     if let Some(m) = req.max_tokens {
         body["max_tokens"] = json!(m);
     }
-    let resp = match st
-        .client
-        .post(format!("{}/chat/completions", st.base_url))
-        .bearer_auth(&st.api_key)
-        .json(&body)
-        .send()
-        .await
+    let resp = match tokio::time::timeout(
+        crate::STREAM_HANDSHAKE_TIMEOUT,
+        st.stream_client
+            .post(format!("{}/chat/completions", st.base_url))
+            .bearer_auth(&st.api_key)
+            .json(&body)
+            .send(),
+    )
+    .await
     {
-        Ok(r) => r,
-        Err(e) => return upstream_failed(e),
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => return upstream_failed(e),
+        Err(_) => {
+            return (
+                StatusCode::GATEWAY_TIMEOUT,
+                Json(json!({"error": "upstream request timed out"})),
+            )
+                .into_response()
+        }
     };
     let status = passthrough_status(resp.status().as_u16());
     let content_type = resp
