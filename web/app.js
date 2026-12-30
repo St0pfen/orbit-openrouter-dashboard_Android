@@ -1,9 +1,11 @@
 const $ = (s) => document.querySelector(s);
 const TOKEN_KEY = 'orm.token', CONV_KEY = 'orm.convs', CUR_KEY = 'orm.cur', MODEL_KEY = 'orm.model', LOG_KEY = 'orm.logs', FAVS_KEY = 'orm.favs';
+const BUDGET_KEY = 'orm.budget', BUDGET_LEVEL_KEY = 'orm.budgetLevel', FREEQ_KEY = 'orm.freeq';
 let token = localStorage.getItem(TOKEN_KEY) || '', models = [];
 let convs = StorageLib.safeParseArray(localStorage.getItem(CONV_KEY));
 let logs = StorageLib.safeParseArray(localStorage.getItem(LOG_KEY));
 let favs = StorageLib.safeParseArray(localStorage.getItem(FAVS_KEY));
+let freeQuotaEvents = StorageLib.safeParseArray(localStorage.getItem(FREEQ_KEY)).map(Number).filter(Number.isFinite);
 let pendingImages = [], pendingGen = 0, imageInflight = 0;
 let modelFilter = 'all', modelSort = 'name';
 let curId = localStorage.getItem(CUR_KEY), model = localStorage.getItem(MODEL_KEY) || '';
@@ -266,6 +268,7 @@ async function refreshKey(opts) {
     keyRetryAt = 0;
     meta = MetaLib.reduceMeta(meta, { type: 'key-ok', key: k });
     syncHeader();
+    checkBudgetFromKey();
   })();
   try {
     return await keyInFlight;
@@ -304,6 +307,7 @@ async function loadMeta() {
     if (err.kind === 'auth') auth = true;
   }
   syncModelsUi();
+  checkBudgetFromKey();
   if (auth) showToken(loadMeta);
 }
 
@@ -383,6 +387,48 @@ function openSheet(title, mode) {
   (search.hidden ? titleEl : search).focus();
   syncBackGuard();
 }
+function renderChatBudget(body) {
+  const c = convs.find((x) => x.id === curId);
+  if (!c) return;
+  const spent = BudgetLib.chatSpend(c.messages);
+  const lim = Number(c.budget);
+  const has = Number.isFinite(lim) && lim > 0;
+  const card = div('account-card chat-budget-card');
+  card.append(div('section-title', 'Chat budget'));
+  card.append(div(
+    'kv-line',
+    has
+      ? `spent ${money(spent, 2)} of ${money(lim, 2)} (${Math.round((spent / lim) * 100)}%)`
+      : `spent ${money(spent, 2)} · no soft limit`
+  ));
+  if (has) card.append(barEl((spent / lim) * 100));
+  const form = document.createElement('form');
+  form.className = 'mgmt-form';
+  const inp = document.createElement('input');
+  inp.type = 'number';
+  inp.min = '0';
+  inp.step = '0.01';
+  inp.placeholder = 'Chat soft limit (USD)';
+  inp.setAttribute('aria-label', 'Chat soft budget in USD');
+  inp.autocomplete = 'off';
+  inp.value = has ? String(lim) : '';
+  const btn = document.createElement('button');
+  btn.type = 'submit';
+  btn.textContent = has ? 'Update' : 'Set';
+  form.onsubmit = (e) => {
+    e.preventDefault();
+    const v = Number(inp.value);
+    if (Number.isFinite(v) && v > 0) c.budget = v;
+    else delete c.budget;
+    save();
+    notice(Number.isFinite(v) && v > 0 ? 'Chat budget saved.' : 'Chat budget cleared.');
+    fillSheet();
+  };
+  form.append(inp, btn);
+  card.append(form, div('sheet-note', 'Soft limit uses local message cost estimates; shown in this options sheet.'));
+  body.append(card);
+}
+
 function fillSheet() {
   const body = $('#sheetBody');
   body.innerHTML = '';
@@ -507,6 +553,7 @@ function fillSheet() {
       k.onclick = () => { sheet.close(); showToken(loadMeta); };
       body.append(k);
     }
+    renderChatBudget(body);
     for (const c of convs) {
       const b = document.createElement('button');
       b.className = 'row' + (c.id === curId ? ' selected' : '');
@@ -548,6 +595,140 @@ function barEl(pct) {
   fill.style.width = Math.max(0, Math.min(100, Number(pct || 0))).toFixed(1) + '%';
   bar.append(fill);
   return bar;
+}
+
+function monthlyBudget() {
+  const n = Number(localStorage.getItem(BUDGET_KEY));
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+function setMonthlyBudget(v) {
+  const n = Number(v);
+  if (Number.isFinite(n) && n > 0) StorageLib.write(localStorage, BUDGET_KEY, String(n), () => {});
+  else localStorage.removeItem(BUDGET_KEY);
+  localStorage.removeItem(BUDGET_LEVEL_KEY);
+}
+function applyBudgetAlert(spent, limit) {
+  if (!(limit > 0)) return;
+  const st = BudgetLib.budgetStatus(spent, limit);
+  const current = st.pct >= 100 ? 100 : st.pct >= 80 ? 80 : st.pct >= 50 ? 50 : 0;
+  const rawPrev = localStorage.getItem(BUDGET_LEVEL_KEY);
+  const prev = rawPrev == null || !Number.isFinite(Number(rawPrev)) ? current : Number(rawPrev);
+  const hit = BudgetLib.crossed(prev, st.pct);
+  if (hit) {
+    notice(`Monthly budget ${hit}%: ${money(st.spent, 2)} of ${money(st.limit, 2)} (${Math.round(st.pct)}%).`);
+  }
+  if (String(current) !== rawPrev) StorageLib.write(localStorage, BUDGET_LEVEL_KEY, String(current), () => {});
+}
+function checkBudgetFromKey() {
+  const limit = monthlyBudget();
+  if (!(limit > 0) || !meta.key) return;
+  const spent = Number(meta.key.usage_monthly);
+  if (Number.isFinite(spent) && spent >= 0) applyBudgetAlert(spent, limit);
+}
+function freeQuotaStatus(now) {
+  return FreeQuotaLib.status(freeQuotaEvents, now == null ? Date.now() : now);
+}
+function recordFreeRequest(reqModel) {
+  if (!String(reqModel || '').endsWith(':free')) return;
+  const now = Date.now();
+  freeQuotaEvents = FreeQuotaLib.record(freeQuotaEvents, now);
+  StorageLib.write(localStorage, FREEQ_KEY, JSON.stringify(freeQuotaEvents), () => notice(QUOTA_MSG));
+  const st = FreeQuotaLib.status(freeQuotaEvents, now);
+  if (st.dayWarning) {
+    notice(`Free-tier quota: ${st.day}/${st.perDay} requests today${st.minuteWarning ? ' · ' + st.minute + '/' + st.perMinute + ' this minute' : ''} (local estimate).`);
+  } else if (st.minuteWarning) {
+    notice(`Free-tier quota: ${st.minute}/${st.perMinute} requests this minute (local estimate).`);
+  }
+}
+async function fetchBudgetActivity() {
+  if (lastActivityRows !== null) return lastActivityRows;
+  try {
+    if (TAURI) {
+      if (!(await invoke('has_mgmt_key'))) return null;
+      const rows = await invoke('activity');
+      lastActivityRows = Array.isArray(rows) ? rows : [];
+      activityFetchedAt = new Date();
+      return lastActivityRows;
+    }
+    const r = await fetch('/api/activity', { headers: hdr() });
+    if (!r.ok) return null;
+    const rows = await r.json();
+    lastActivityRows = Array.isArray(rows) ? rows : [];
+    activityFetchedAt = new Date();
+    return lastActivityRows;
+  } catch {
+    return null;
+  }
+}
+function signedMoney(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return '—';
+  return (n >= 0 ? '+' : '−') + money(Math.abs(n), 2);
+}
+async function renderBudgetCard(body) {
+  const rows = await fetchBudgetActivity();
+  const now = new Date();
+  const y = now.getUTCFullYear(), mo = now.getUTCMonth() + 1, day = now.getUTCDate();
+  const p2 = (n) => String(n).padStart(2, '0');
+  const month = y + '-' + p2(mo);
+  const today = month + '-' + p2(day);
+  const daysInMonth = new Date(Date.UTC(y, mo, 0)).getUTCDate();
+  const activitySpend = rows ? BudgetLib.monthSpend(rows, month) : 0;
+  const keyMonth = meta.key ? Number(meta.key.usage_monthly) : NaN;
+  const spent = Math.max(Number.isFinite(keyMonth) && keyMonth >= 0 ? keyMonth : 0, activitySpend);
+  const limit = monthlyBudget();
+  const st = BudgetLib.budgetStatus(spent, limit);
+  const projected = BudgetLib.projectMonth(spent, day, daysInMonth);
+  const tr = BudgetLib.trend(rows || [], today);
+  const trendText = tr.pct == null
+    ? `7d ${money(tr.current, 2)} vs ${money(tr.previous, 2)}`
+    : `7d ${money(tr.current, 2)} vs ${money(tr.previous, 2)} (${signedMoney(tr.delta)} · ${tr.pct >= 0 ? '+' : ''}${tr.pct.toFixed(0)}%)`;
+
+  const card = div('account-card budget-card');
+  card.append(div('section-title', 'Monthly budget'));
+  if (limit > 0) {
+    card.append(div(
+      'kv-line',
+      `spent ${money(spent, 2)} of ${money(limit, 2)} · ${Math.round(st.pct)}%${st.level === 'ok' ? '' : ' · ' + st.level}`
+    ));
+    card.append(barEl(st.pct));
+  } else {
+    card.append(div('kv-line', `spent ${money(spent, 2)} this month · no budget set`));
+  }
+  card.append(div('kv-line', `projected month-end ${money(projected, 2)} (day ${day}/${daysInMonth})`));
+  card.append(div('kv-line', trendText));
+  card.append(div('sheet-note', 'Spend from /key usage_monthly and UTC activity days (today may lag).'));
+
+  const form = document.createElement('form');
+  form.className = 'mgmt-form';
+  const inp = document.createElement('input');
+  inp.type = 'number';
+  inp.min = '0';
+  inp.step = '0.01';
+  inp.placeholder = 'Monthly budget (USD)';
+  inp.setAttribute('aria-label', 'Monthly budget in USD');
+  inp.autocomplete = 'off';
+  inp.value = limit > 0 ? String(limit) : '';
+  const btn = document.createElement('button');
+  btn.type = 'submit';
+  btn.textContent = limit > 0 ? 'Update budget' : 'Set budget';
+  form.onsubmit = (e) => {
+    e.preventDefault();
+    setMonthlyBudget(inp.value);
+    notice(Number(inp.value) > 0 ? 'Monthly budget saved.' : 'Monthly budget cleared.');
+    fillSheet();
+  };
+  form.append(inp, btn);
+  card.append(form);
+
+  const fq = freeQuotaStatus(Date.now());
+  card.append(div(
+    'kv-line' + (fq.warning ? ' err' : ''),
+    `free-tier local quota: ${fq.day}/${fq.perDay} today · ${fq.minute}/${fq.perMinute} this minute` +
+      (fq.warning ? ' · limit reached (local estimate)' : '')
+  ));
+  body.append(card);
+  if (limit > 0) applyBudgetAlert(spent, limit);
 }
 
 async function renderCredits(body) {
@@ -592,12 +773,14 @@ async function renderCredits(body) {
       ));
     }
     body.append(card);
+    await renderBudgetCard(body);
   } catch (e) {
     if (sheetMode !== 'credits') return;
     body.innerHTML = '';
     const status = Number(e && e.status);
     const msg = status === 403 ? 'credits require admin/management key' : String((e && e.message) || e);
     body.append(errNote(msg));
+    await renderBudgetCard(body);
   }
 }
 
@@ -1173,6 +1356,7 @@ async function send() {
   if (!model) { openSheet('Models', 'models'); return; }
   const reqModel = model;
   const convId = curId;
+  recordFreeRequest(reqModel);
   input.value = '';
   autoGrow();
   const images = pendingImages.slice();
@@ -1182,6 +1366,7 @@ async function send() {
   pendingGen++;
   renderPending();
   const c = cur();
+  const chatSpentBefore = BudgetLib.chatSpend(c.messages);
   c.messages.push({ role: 'user', content });
   const payload = c.messages
     .filter((m) => m.role !== 'error')
@@ -1296,6 +1481,13 @@ async function send() {
       if (node.isConnected) paint(node, msg);
       else if (curId === convId) render();
       refreshKey();
+      const chatLimit = Number(c.budget);
+      if (Number.isFinite(chatLimit) && chatLimit > 0) {
+        const chatSpent = BudgetLib.chatSpend(c.messages);
+        if (chatSpent >= chatLimit && chatSpentBefore < chatLimit) {
+          notice(`Chat budget reached: ${money(chatSpent, 2)} of ${money(chatLimit, 2)}.`);
+        }
+      }
       if (shouldLog) {
         addLog({
           id: streamGenId,

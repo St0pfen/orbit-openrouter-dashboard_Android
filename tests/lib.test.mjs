@@ -6,7 +6,7 @@ import path from 'node:path';
 
 const require = createRequire(import.meta.url);
 const here = path.dirname(fileURLToPath(import.meta.url));
-const { A11yLib, ActivityLib, BackLib, ChatLib, FormatLib, ImageLib, LogLib, MDLib, MetaLib, ModelLib, RateLib, SseLib, StorageLib, StreamLib, UtilLib } = require(path.join(here, '..', 'web', 'lib.js'));
+const { A11yLib, ActivityLib, BackLib, BudgetLib, ChatLib, FormatLib, FreeQuotaLib, ImageLib, LogLib, MDLib, MetaLib, ModelLib, RateLib, SseLib, StorageLib, StreamLib, UtilLib } = require(path.join(here, '..', 'web', 'lib.js'));
 
 // ---- MDLib.parse ----
 
@@ -1462,4 +1462,155 @@ test('FormatLib.logTime: shows year for other years and never NaN.NaN', () => {
     const out = FormatLib.logTime(bad, now);
     assert.ok(!/NaN/.test(out), `unexpected NaN for ${String(bad)}: ${out}`);
   }
+});
+
+
+// ---- BudgetLib ----
+
+const BUDGET_ROWS = [
+  { date: '2026-11-30', usage: 9 },
+  { date: '2026-12-01', usage: 1 },
+  { date: '2026-12-02', usage: 2 },
+  { date: '2026-12-10', usage: 3 },
+  { date: '2026-12-11', usage: 4 },
+  { date: '2026-12-12', usage: 5 },
+  { date: '2026-12-20', usage: 6 },
+  { date: '2026-12-21', usage: 7 },
+];
+
+test('BudgetLib.monthSpend: sums only the requested UTC month', () => {
+  assert.equal(BudgetLib.monthSpend(BUDGET_ROWS, '2026-12'), 28);
+  assert.equal(BudgetLib.monthSpend(BUDGET_ROWS, '2026-11'), 9);
+  assert.equal(BudgetLib.monthSpend(BUDGET_ROWS, '2026-10'), 0);
+});
+
+test('BudgetLib.monthSpend: ignores invalid rows and handles non-arrays', () => {
+  assert.equal(BudgetLib.monthSpend(null, '2026-12'), 0);
+  assert.equal(BudgetLib.monthSpend([{ date: '2026-12-01', usage: 'x' }, { date: 'bad', usage: 5 }, null], '2026-12'), 0);
+  assert.equal(BudgetLib.monthSpend(BUDGET_ROWS, 'bad'), 0);
+});
+
+test('BudgetLib.projectMonth: extrapolates month-end spend from daily pace', () => {
+  assert.equal(BudgetLib.projectMonth(10, 10, 30), 30);
+  assert.equal(BudgetLib.projectMonth(0, 10, 31), 0);
+  assert.equal(BudgetLib.projectMonth(5, 0, 31), 0);
+  assert.equal(BudgetLib.projectMonth(5, 10, 0), 0);
+  assert.equal(BudgetLib.projectMonth(NaN, 10, 31), 0);
+  assert.equal(BudgetLib.projectMonth(10, 31, 31), 10);
+});
+
+test('BudgetLib.trend: compares last 7 UTC days with the prior 7 days', () => {
+  const rows = [
+    { date: '2026-12-13', usage: 1 }, // today window
+    { date: '2026-12-10', usage: 1 },
+    { date: '2026-12-07', usage: 1 }, // first day of today window (today-6)
+    { date: '2026-12-06', usage: 2 }, // prior window
+    { date: '2026-11-30', usage: 2 }, // prior window
+    { date: '2026-11-29', usage: 99 }, // too old, ignored
+  ];
+  const t = BudgetLib.trend(rows, '2026-12-13');
+  assert.equal(t.current, 3);
+  assert.equal(t.previous, 4);
+  assert.equal(t.delta, -1);
+  assert.ok(Math.abs(t.pct - (-25)) < 1e-9);
+});
+
+test('BudgetLib.trend: pct is null when prior week had no spend', () => {
+  const t = BudgetLib.trend([{ date: '2026-12-13', usage: 2 }], '2026-12-13');
+  assert.equal(t.current, 2);
+  assert.equal(t.previous, 0);
+  assert.equal(t.delta, 2);
+  assert.equal(t.pct, null);
+});
+
+test('BudgetLib.trend: invalid inputs yield zeroed trend', () => {
+  const t = BudgetLib.trend(null, '2026-12-13');
+  assert.deepEqual(t, { current: 0, previous: 0, delta: 0, pct: null });
+  assert.equal(BudgetLib.trend(BUDGET_ROWS, 'bad').current, 0);
+});
+
+test('BudgetLib.budgetStatus: classifies ok/warn/high/over at 50/80/100 percent', () => {
+  assert.equal(BudgetLib.budgetStatus(1, 10).level, 'ok');
+  assert.equal(BudgetLib.budgetStatus(5, 10).level, 'warn');
+  assert.equal(BudgetLib.budgetStatus(8, 10).level, 'high');
+  assert.equal(BudgetLib.budgetStatus(10, 10).level, 'over');
+  assert.equal(BudgetLib.budgetStatus(12, 10).level, 'over');
+  assert.equal(BudgetLib.budgetStatus(3, 10).pct, 30);
+});
+
+test('BudgetLib.budgetStatus: missing/invalid limit returns none state', () => {
+  for (const lim of [0, -5, null, undefined, NaN, 'x']) {
+    const s = BudgetLib.budgetStatus(4, lim);
+    assert.equal(s.level, 'none');
+    assert.equal(s.pct, 0);
+    assert.equal(s.limit, 0);
+  }
+});
+
+test('BudgetLib.crossed: returns the highest newly crossed threshold', () => {
+  assert.equal(BudgetLib.crossed(0, 0), null);
+  assert.equal(BudgetLib.crossed(0, 49), null);
+  assert.equal(BudgetLib.crossed(0, 50), 50);
+  assert.equal(BudgetLib.crossed(49, 55), 50);
+  assert.equal(BudgetLib.crossed(50, 79), null);
+  assert.equal(BudgetLib.crossed(50, 85), 80);
+  assert.equal(BudgetLib.crossed(0, 120), 100);
+  assert.equal(BudgetLib.crossed(80, 60), null);
+});
+
+test('BudgetLib.chatSpend: sums assistant message costs safely', () => {
+  const msgs = [
+    { role: 'user', content: 'hi' },
+    { role: 'assistant', usage: { cost: 0.02 } },
+    { role: 'assistant', usage: { cost: 0.03 } },
+    { role: 'assistant', usage: {} },
+    { role: 'assistant', usage: { cost: 'nope' } },
+  ];
+  assert.ok(Math.abs(BudgetLib.chatSpend(msgs) - 0.05) < 1e-9);
+  assert.equal(BudgetLib.chatSpend(null), 0);
+});
+
+// ---- FreeQuotaLib ----
+
+test('FreeQuotaLib: counts requests in the last minute and last day', () => {
+  const now = 1000000000;
+  const events = [now - 61000, now - 59000, now - 1000, now - 86400001];
+  const c = FreeQuotaLib.counts(events, now);
+  assert.equal(c.minute, 2); // now-59000 and now-1000
+  assert.equal(c.day, 3); // excludes now-86400001
+});
+
+test('FreeQuotaLib.record: prunes older than 24h and appends now', () => {
+  const now = 1000000000;
+  const out = FreeQuotaLib.record([now - 90000000, now - 1000], now);
+  assert.deepEqual(out, [now - 1000, now]);
+  assert.deepEqual(FreeQuotaLib.record(null, now), [now]);
+});
+
+test('FreeQuotaLib.status: warns at 20/min and 50/day defaults', () => {
+  const now = 5000000000;
+  const minuteEvents = Array.from({ length: 20 }, (_, i) => now - i * 1000);
+  let s = FreeQuotaLib.status(minuteEvents, now);
+  assert.equal(s.minute, 20);
+  assert.equal(s.perMinute, 20);
+  assert.equal(s.perDay, 50);
+  assert.equal(s.minuteWarning, true);
+  assert.equal(s.dayWarning, false);
+  assert.equal(s.warning, true);
+
+  const dayEvents = Array.from({ length: 50 }, (_, i) => now - i * 60000);
+  s = FreeQuotaLib.status(dayEvents, now + 1); // most are >1min ago
+  assert.equal(s.day, 50);
+  assert.equal(s.dayWarning, true);
+
+  s = FreeQuotaLib.status([now], now);
+  assert.equal(s.warning, false);
+});
+
+test('FreeQuotaLib.status: supports custom limits', () => {
+  const now = 5000000000;
+  const s = FreeQuotaLib.status([now, now - 100], now, { perMinute: 2, perDay: 5 });
+  assert.equal(s.perMinute, 2);
+  assert.equal(s.perDay, 5);
+  assert.equal(s.minuteWarning, true);
 });
