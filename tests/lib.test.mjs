@@ -6,7 +6,7 @@ import path from 'node:path';
 
 const require = createRequire(import.meta.url);
 const here = path.dirname(fileURLToPath(import.meta.url));
-const { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, UtilLib } = require(path.join(here, '..', 'web', 'lib.js'));
+const { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, UtilLib, StreamLib } = require(path.join(here, '..', 'web', 'lib.js'));
 
 // ---- MDLib.parse ----
 
@@ -693,4 +693,86 @@ test('debounce: cancel drops a pending call', async () => {
   fn.cancel();
   await sleep(40);
   assert.deepEqual(calls, []);
+});
+
+// ---- StreamLib ----
+
+test('isPartialAnswer: true for text or reasoning, false for empty', () => {
+  assert.equal(StreamLib.isPartialAnswer({ content: 'Hello', reasoning: '' }), true);
+  assert.equal(StreamLib.isPartialAnswer({ content: '', reasoning: 'thinking' }), true);
+  assert.equal(StreamLib.isPartialAnswer({ content: '', reasoning: '' }), false);
+  assert.equal(StreamLib.isPartialAnswer({ content: '   ', reasoning: '\n' }), false);
+  assert.equal(StreamLib.isPartialAnswer(null), false);
+  assert.equal(StreamLib.isPartialAnswer(undefined), false);
+});
+
+test('afterStreamError: keeps a partial answer and appends an error entry', () => {
+  const user = { role: 'user', content: 'hi' };
+  const msg = { role: 'assistant', content: 'partial answer', reasoning: '', streaming: true };
+  const messages = [user, msg];
+  const out = StreamLib.afterStreamError(messages, msg, 'connection reset');
+  assert.deepEqual(out.map((m) => m.role), ['user', 'assistant', 'error']);
+  assert.equal(out[1].content, 'partial answer');
+  assert.equal(out[1].streaming, false);
+  assert.equal(out[2].content, 'connection reset');
+  // inputs are not mutated
+  assert.equal(messages.length, 2);
+  assert.equal(msg.streaming, true);
+});
+
+test('afterStreamError: keeps partial reasoning-only answer', () => {
+  const msg = { role: 'assistant', content: '', reasoning: 'still thinking', streaming: true };
+  const out = StreamLib.afterStreamError([{ role: 'user', content: 'q' }, msg], msg, 'boom');
+  assert.deepEqual(out.map((m) => m.role), ['user', 'assistant', 'error']);
+  assert.equal(out[1].reasoning, 'still thinking');
+});
+
+test('afterStreamError: replaces an empty answer with the error entry', () => {
+  const msg = { role: 'assistant', content: '', reasoning: '', streaming: true };
+  const out = StreamLib.afterStreamError([{ role: 'user', content: 'q' }, msg], msg, 'boom');
+  assert.deepEqual(out.map((m) => m.role), ['user', 'error']);
+  assert.equal(out[1].content, 'boom');
+});
+
+test('afterStreamError: falls back to a default message', () => {
+  const msg = { role: 'assistant', content: '', reasoning: '' };
+  const out = StreamLib.afterStreamError([msg], msg, '');
+  assert.equal(out.at(-1).content, 'request failed');
+});
+
+test('restoreDraft: restores saved text and images when input is empty', () => {
+  const out = StreamLib.restoreDraft(
+    { text: '', images: [] },
+    { text: 'describe this', images: ['a.png', 'b.png'] },
+  );
+  assert.equal(out.text, 'describe this');
+  assert.deepEqual(out.images, ['a.png', 'b.png']);
+  // saved arrays are copied, not shared
+  const saved = { text: 'x', images: ['a.png'] };
+  const r = StreamLib.restoreDraft({ text: '', images: [] }, saved);
+  r.images.push('c.png');
+  assert.deepEqual(saved.images, ['a.png']);
+});
+
+test('restoreDraft: does not overwrite text the user typed meanwhile', () => {
+  const out = StreamLib.restoreDraft(
+    { text: 'new text', images: [] },
+    { text: 'old text', images: ['a.png'] },
+  );
+  assert.equal(out.text, 'new text');
+  assert.deepEqual(out.images, ['a.png']);
+});
+
+test('restoreDraft: keeps images the user attached meanwhile', () => {
+  const out = StreamLib.restoreDraft(
+    { text: '   ', images: ['new.png'] },
+    { text: 'old text', images: ['old.png'] },
+  );
+  assert.equal(out.text, 'old text');
+  assert.deepEqual(out.images, ['new.png']);
+});
+
+test('restoreDraft: tolerates missing fields', () => {
+  assert.deepEqual(StreamLib.restoreDraft(null, null), { text: '', images: [] });
+  assert.deepEqual(StreamLib.restoreDraft({ text: 't' }, { text: 'x' }), { text: 't', images: [] });
 });
