@@ -57,11 +57,38 @@ mod android_jni {
         Ok(VM.get_or_init(|| vm))
     }
 
+    // `FindClass` from a native (Rust) thread uses the system class loader and
+    // cannot see app classes, so resolve the class through the Android context's
+    // class loader explicitly.
+    fn load_class<'a>(env: &mut JNIEnv<'a>) -> jni::errors::Result<jni::objects::JClass<'a>> {
+        let ctx = ndk_context::android_context();
+        // SAFETY: ndk-context exposes the process-wide Context as a global JNI ref;
+        // forgetting the wrapper keeps us from deleting that global reference.
+        let ctx_obj = unsafe { JObject::from_raw(ctx.context().cast()) };
+        let loader = env.call_method(
+            &ctx_obj,
+            "getClassLoader",
+            "()Ljava/lang/ClassLoader;",
+            &[],
+        )?;
+        std::mem::forget(ctx_obj);
+        let loader_obj = loader.l()?;
+        let name = env.new_string(CLASS.replace('/', "."))?;
+        let cls = env.call_method(
+            &loader_obj,
+            "loadClass",
+            "(Ljava/lang/String;)Ljava/lang/Class;",
+            &[JValue::Object(&name)],
+        )?;
+        Ok(cls.l()?.into())
+    }
+
     fn invoke(env: &mut JNIEnv, method: &str, input: &str) -> jni::errors::Result<String> {
         let jinput = env.new_string(input)?;
         let input_obj = JObject::from(jinput);
         let obj = JValue::Object(&input_obj);
-        let result = env.call_static_method(CLASS, method, SIGNATURE, &[obj])?;
+        let cls = load_class(env)?;
+        let result = env.call_static_method(cls, method, SIGNATURE, &[obj])?;
         let out = result.l()?;
         let jout = JString::from(out);
         let text: String = env.get_string(&jout)?.into();
