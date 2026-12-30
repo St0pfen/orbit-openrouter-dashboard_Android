@@ -318,6 +318,7 @@ pub struct ChatOptions {
     pub reasoning_effort: Option<String>,
     pub session_id: Option<String>,
     pub tools: Option<Value>,
+    pub provider: Option<Value>,
 }
 
 /// Build the upstream /chat/completions request body for a streaming chat.
@@ -351,6 +352,9 @@ pub fn chat_request_body(model: &str, messages: &[Value], opts: &ChatOptions) ->
     }
     if let Some(t) = opts.tools.as_ref().filter(|t| !t.is_null()) {
         body["tools"] = t.clone();
+    }
+    if let Some(p) = opts.provider.as_ref().filter(|p| p.is_object()) {
+        body["provider"] = p.clone();
     }
     body
 }
@@ -446,6 +450,7 @@ mod tests {
                 reasoning_effort: Some("high".to_string()),
                 session_id: None,
                 tools: None,
+                provider: None,
             },
         );
         assert_eq!(opts["temperature"], json!(0.5));
@@ -466,6 +471,30 @@ mod tests {
         assert!(blank.get("session_id").is_none());
         let none = chat_request_body("m/one", &msgs, &opts(None));
         assert!(none.get("session_id").is_none());
+    }
+
+    #[test]
+    fn chat_body_forwards_provider_only_when_object() {
+        let msgs = vec![json!({"role": "user", "content": "hi"})];
+        let routing = json!({"sort": "price", "only": ["openai"], "data_collection": "deny"});
+        let with = chat_request_body(
+            "m/one",
+            &msgs,
+            &ChatOptions { provider: Some(routing.clone()), ..ChatOptions::default() },
+        );
+        assert_eq!(with["provider"], routing);
+        let null = chat_request_body(
+            "m/one",
+            &msgs,
+            &ChatOptions { provider: Some(Value::Null), ..ChatOptions::default() },
+        );
+        assert!(null.get("provider").is_none());
+        let scalar = chat_request_body(
+            "m/one",
+            &msgs,
+            &ChatOptions { provider: Some(json!("price")), ..ChatOptions::default() },
+        );
+        assert!(scalar.get("provider").is_none());
     }
 
     #[test]

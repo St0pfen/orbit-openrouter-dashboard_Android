@@ -258,6 +258,7 @@ async fn chat(
     seed: Option<i64>,
     reasoning_effort: Option<String>,
     tools: Option<Value>,
+    provider: Option<Value>,
     web_search: Option<bool>,
     stream_id: u32,
     on_event: Channel<StreamEvent>,
@@ -274,6 +275,7 @@ async fn chat(
         reasoning_effort,
         session_id,
         tools,
+        provider,
     };
     let body = chat_request_body(&model, &messages, &opts);
     let cancel = Arc::new(CancelToken::new());

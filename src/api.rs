@@ -326,6 +326,7 @@ struct ChatRequest {
     seed: Option<i64>,
     reasoning_effort: Option<String>,
     tools: Option<Value>,
+    provider: Option<Value>,
     web_search: Option<bool>,
 }
 
@@ -353,6 +354,7 @@ async fn chat(
         reasoning_effort: req.reasoning_effort,
         session_id: req.session_id,
         tools,
+        provider: req.provider,
     };
     let body = chat_request_body(&req.model, &req.messages, &opts);
     let resp = match tokio::time::timeout(

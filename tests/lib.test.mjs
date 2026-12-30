@@ -6,7 +6,7 @@ import path from 'node:path';
 
 const require = createRequire(import.meta.url);
 const here = path.dirname(fileURLToPath(import.meta.url));
-const { A11yLib, ActivityLib, BackLib, BudgetLib, ChatLib, EndpointLib, FormatLib, FreeQuotaLib, ImageLib, LogLib, MDLib, MetaLib, ModelLib, OptionsLib, RateLib, SseLib, StorageLib, StreamLib, UsageLib, UtilLib } = require(path.join(here, '..', 'web', 'lib.js'));
+const { A11yLib, ActivityLib, BackLib, BudgetLib, ChatLib, EndpointLib, FormatLib, FreeQuotaLib, ImageLib, LogLib, MDLib, MetaLib, ModelLib, OptionsLib, RateLib, RoutingLib, SseLib, StorageLib, StreamLib, UsageLib, UtilLib } = require(path.join(here, '..', 'web', 'lib.js'));
 
 // ---- MDLib.parse ----
 
@@ -2020,4 +2020,106 @@ test('parseLine: delta annotations are surfaced', () => {
   assert.deepEqual(ev.annotations, [
     { type: 'url_citation', url_citation: { url: 'https://example.com', title: 'Example' } },
   ]);
+});
+
+// ---- RoutingLib ----
+
+test('RoutingLib.buildProvider: empty or blank options return null', () => {
+  assert.equal(RoutingLib.buildProvider(null), null);
+  assert.equal(RoutingLib.buildProvider(undefined), null);
+  assert.equal(RoutingLib.buildProvider({}), null);
+  assert.equal(RoutingLib.buildProvider({ sort: '', only: ' , ', ignore: '  ', max_price: '' }), null);
+});
+
+test('RoutingLib.buildProvider: sort accepts price, latency, throughput only', () => {
+  assert.deepEqual(RoutingLib.buildProvider({ sort: 'price' }), { sort: 'price' });
+  assert.deepEqual(RoutingLib.buildProvider({ sort: ' Latency ' }), { sort: 'latency' });
+  assert.deepEqual(RoutingLib.buildProvider({ sort: 'throughput' }), { sort: 'throughput' });
+  assert.equal(RoutingLib.buildProvider({ sort: 'random' }), null);
+});
+
+test('RoutingLib.buildProvider: only and ignore parse comma lists, trim, lowercase, dedupe', () => {
+  assert.deepEqual(
+    RoutingLib.buildProvider({ only: 'OpenAI, anthropic , openai,   google ' }),
+    { only: ['openai', 'anthropic', 'google'] }
+  );
+  assert.deepEqual(
+    RoutingLib.buildProvider({ ignore: 'deepinfra, !together, deepinfra' }),
+    { ignore: ['deepinfra', 'together'] }
+  );
+  const v = RoutingLib.validate({ only: 'good-one, bad slug!, good_one' });
+  assert.equal(v.ok, false);
+  assert.ok(v.errors.some((e) => e.indexOf('only') >= 0));
+  assert.deepEqual(v.provider, { only: ['good-one', 'good_one'] });
+});
+
+test('RoutingLib.buildProvider: toggles become exact provider fields', () => {
+  assert.deepEqual(RoutingLib.buildProvider({ allow_fallbacks: false }), { allow_fallbacks: false });
+  assert.deepEqual(RoutingLib.buildProvider({ allow_fallbacks: true }), { allow_fallbacks: true });
+  assert.deepEqual(RoutingLib.buildProvider({ data_collection: 'deny' }), { data_collection: 'deny' });
+  assert.deepEqual(RoutingLib.buildProvider({ data_collection: 'allow' }), { data_collection: 'allow' });
+  assert.deepEqual(RoutingLib.buildProvider({ zdr: true }), { zdr: true });
+  assert.deepEqual(RoutingLib.buildProvider({ zdr: false }), { zdr: false });
+  assert.equal(RoutingLib.buildProvider({ data_collection: 'maybe' }), null);
+  assert.equal(RoutingLib.buildProvider({ allow_fallbacks: 'no' }), null);
+});
+
+test('RoutingLib.buildProvider: max_price scalar applies to prompt and completion', () => {
+  assert.deepEqual(RoutingLib.buildProvider({ max_price: '2.5' }), {
+    max_price: { prompt: 2.5, completion: 2.5 },
+  });
+  assert.deepEqual(RoutingLib.buildProvider({ max_price: 0 }), {
+    max_price: { prompt: 0, completion: 0 },
+  });
+  assert.deepEqual(
+    RoutingLib.buildProvider({ max_price: { prompt: '1', completion: 4, request: 0.1, image: 2, junk: 9 } }),
+    { max_price: { prompt: 1, completion: 4, request: 0.1, image: 2 } }
+  );
+  assert.equal(RoutingLib.buildProvider({ max_price: 'abc' }), null);
+  assert.equal(RoutingLib.buildProvider({ max_price: -1 }), null);
+  assert.equal(RoutingLib.buildProvider({ max_price: { prompt: -1 } }), null);
+});
+
+test('RoutingLib.buildProvider: full combination keeps only valid fields', () => {
+  assert.deepEqual(
+    RoutingLib.buildProvider({
+      sort: 'price',
+      only: 'openai, anthropic',
+      ignore: 'together',
+      allow_fallbacks: false,
+      data_collection: 'deny',
+      zdr: true,
+      max_price: '3',
+      unknown: 'drop me',
+    }),
+    {
+      sort: 'price',
+      only: ['openai', 'anthropic'],
+      ignore: ['together'],
+      allow_fallbacks: false,
+      data_collection: 'deny',
+      zdr: true,
+      max_price: { prompt: 3, completion: 3 },
+    }
+  );
+});
+
+test('RoutingLib.summary: empty when inactive, readable when active', () => {
+  assert.equal(RoutingLib.summary(null), '');
+  assert.equal(RoutingLib.summary({}), '');
+  assert.equal(RoutingLib.summary({ sort: 'price' }), 'Sort: price');
+  assert.equal(
+    RoutingLib.summary({
+      sort: 'latency',
+      only: 'OpenAI, Anthropic',
+      ignore: 'Together',
+      allow_fallbacks: false,
+      data_collection: 'deny',
+      zdr: true,
+      max_price: '2.5',
+    }),
+    'Sort: latency · Only: openai, anthropic · Ignore: together · No fallbacks · Data collection: deny · ZDR · Max $2.5/M'
+  );
+  assert.equal(RoutingLib.summary({ max_price: { prompt: 1, completion: 5 } }), 'Max $1 / $5 per M');
+  assert.equal(RoutingLib.summary({ sort: 'bogus' }), '');
 });

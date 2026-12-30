@@ -1069,6 +1069,107 @@ Object.assign(ChatLib, {
   },
 });
 
+const RoutingLib = {
+  SORTS: ['price', 'latency', 'throughput'],
+  PROVIDER_SLUG_RE: /^[a-z0-9][a-z0-9._-]*$/i,
+
+  _slugList(value, field, errors) {
+    const raw = Array.isArray(value) ? value : String(value == null ? '' : value).split(',');
+    const out = [];
+    for (const item of raw) {
+      const s = String(item == null ? '' : item).trim().replace(/^!/, '').toLowerCase();
+      if (!s) continue;
+      if (!RoutingLib.PROVIDER_SLUG_RE.test(s)) {
+        errors.push(field + ': invalid provider "' + s + '"');
+        continue;
+      }
+      if (out.indexOf(s) < 0) out.push(s);
+    }
+    return out;
+  },
+
+  _priceNumber(v) {
+    if (v == null || v === '' || typeof v === 'boolean') return NaN;
+    const n = Number(v);
+    return Number.isFinite(n) && n >= 0 ? n : NaN;
+  },
+
+  // Validated OpenRouter `provider` object for the chat request body, or null
+  // when nothing active remains. Errors are returned alongside the valid part.
+  validate(raw) {
+    const r = raw && typeof raw === 'object' ? raw : {};
+    const errors = [];
+    const p = {};
+    const sort = String(r.sort == null ? '' : r.sort).trim().toLowerCase();
+    if (sort) {
+      if (RoutingLib.SORTS.indexOf(sort) >= 0) p.sort = sort;
+      else errors.push('sort: must be price, latency or throughput');
+    }
+    const only = RoutingLib._slugList(r.only, 'only', errors);
+    if (only.length) p.only = only;
+    const ignore = RoutingLib._slugList(r.ignore, 'ignore', errors);
+    if (ignore.length) p.ignore = ignore;
+    for (const key of ['allow_fallbacks', 'zdr']) {
+      const v = r[key];
+      if (v == null || v === '') continue;
+      if (typeof v === 'boolean') p[key] = v;
+      else errors.push(key + ': must be true or false');
+    }
+    const dc = String(r.data_collection == null ? '' : r.data_collection).trim().toLowerCase();
+    if (dc) {
+      if (dc === 'deny' || dc === 'allow') p.data_collection = dc;
+      else errors.push('data_collection: must be allow or deny');
+    }
+    const mp = r.max_price;
+    if (mp != null && mp !== '') {
+      if (typeof mp === 'object' && !Array.isArray(mp)) {
+        const out = {};
+        for (const key of ['prompt', 'completion', 'request', 'image']) {
+          if (mp[key] == null || mp[key] === '') continue;
+          const n = RoutingLib._priceNumber(mp[key]);
+          if (Number.isFinite(n)) out[key] = n;
+          else errors.push('max_price.' + key + ': must be a non-negative number');
+        }
+        if (Object.keys(out).length) p.max_price = out;
+      } else {
+        const n = RoutingLib._priceNumber(mp);
+        if (Number.isFinite(n)) p.max_price = { prompt: n, completion: n };
+        else errors.push('max_price: must be a non-negative number');
+      }
+    }
+    const provider = Object.keys(p).length ? p : null;
+    return { ok: errors.length === 0, errors, provider };
+  },
+
+  // Provider object for the request body, or null when no routing is active.
+  buildProvider(raw) {
+    return RoutingLib.validate(raw).provider;
+  },
+
+  // Human-readable hint for the options sheet; empty when routing is inactive.
+  summary(raw) {
+    const p = RoutingLib.buildProvider(raw);
+    if (!p) return '';
+    const parts = [];
+    if (p.sort) parts.push('Sort: ' + p.sort);
+    if (p.only) parts.push('Only: ' + p.only.join(', '));
+    if (p.ignore) parts.push('Ignore: ' + p.ignore.join(', '));
+    if (p.allow_fallbacks === false) parts.push('No fallbacks');
+    if (p.data_collection) parts.push('Data collection: ' + p.data_collection);
+    if (p.zdr === true) parts.push('ZDR');
+    if (p.max_price) {
+      const pr = p.max_price;
+      if (pr.prompt != null && pr.completion != null && pr.prompt !== pr.completion) {
+        parts.push('Max $' + pr.prompt + ' / $' + pr.completion + ' per M');
+      } else {
+        const one = pr.prompt != null ? pr.prompt : pr.completion;
+        if (one != null) parts.push('Max $' + one + '/M');
+      }
+    }
+    return parts.join(' \u00b7 ');
+  },
+};
+
 const StreamLib = {
   // True when an assistant message already holds visible streamed output.
   isPartialAnswer(msg) {
@@ -1632,6 +1733,7 @@ globalThis.StreamLib = StreamLib;
 globalThis.RateLib = RateLib;
 globalThis.UtilLib = UtilLib;
 globalThis.ChatLib = ChatLib;
+globalThis.RoutingLib = RoutingLib;
 globalThis.OptionsLib = OptionsLib;
 globalThis.ImageLib = ImageLib;
 globalThis.FormatLib = FormatLib;
@@ -1640,5 +1742,5 @@ globalThis.FreeQuotaLib = FreeQuotaLib;
 globalThis.UsageLib = UsageLib;
 globalThis.EndpointLib = EndpointLib;
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, A11yLib, ChatLib, OptionsLib, StreamLib, RateLib, UtilLib, ImageLib, FormatLib, BudgetLib, FreeQuotaLib, UsageLib, EndpointLib };
+  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, A11yLib, ChatLib, OptionsLib, RoutingLib, StreamLib, RateLib, UtilLib, ImageLib, FormatLib, BudgetLib, FreeQuotaLib, UsageLib, EndpointLib };
 }
