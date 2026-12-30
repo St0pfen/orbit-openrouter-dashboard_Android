@@ -172,6 +172,10 @@ scripts/      build-android.sh (build, zipalign, sign, verify arm64 debug APK)
 dist/         gitignored; signed APK built by scripts/build-android.sh
 ```
 
+## License
+
+MIT — see [LICENSE](LICENSE).
+
 ## Status
 
 Early but usable. Version 0.1.0 covers chat, models, credits, activity, logs and
