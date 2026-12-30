@@ -377,9 +377,11 @@ async fn generate_image(
     state: State<'_, AppState>,
     model: String,
     prompt: String,
+    references: Option<Vec<String>>,
 ) -> Result<Value, String> {
     let key = state.key()?;
-    let body = image_request_body(&model, &prompt)
+    let references = references.unwrap_or_default();
+    let body = image_request_body(&model, &prompt, &references)
         .ok_or_else(|| "model and prompt are required".to_string())?;
     let v = post_json_with_key(&state, "/images", &key, &body).await?;
     Ok(json!({"images": trim_images(&v)}))

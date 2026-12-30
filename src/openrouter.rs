@@ -87,9 +87,27 @@ fn media_request_body(model: &str, prompt: &str) -> Option<Value> {
     Some(json!({"model": model, "prompt": prompt}))
 }
 
-/// Build the upstream POST /images body.
-pub fn image_request_body(model: &str, prompt: &str) -> Option<Value> {
-    media_request_body(model, prompt)
+/// Build the upstream POST /images body. Attached source images are sent as
+/// input_references; blank/duplicate entries are ignored and the field is
+/// omitted entirely when none remain.
+pub fn image_request_body(model: &str, prompt: &str, references: &[String]) -> Option<Value> {
+    let mut body = media_request_body(model, prompt)?;
+    let mut urls: Vec<&str> = Vec::new();
+    for raw in references {
+        let url = raw.trim();
+        if url.is_empty() || urls.contains(&url) {
+            continue;
+        }
+        urls.push(url);
+    }
+    if !urls.is_empty() {
+        let refs: Vec<Value> = urls
+            .iter()
+            .map(|u| json!({"type": "image_url", "image_url": {"url": u}}))
+            .collect();
+        body["input_references"] = Value::Array(refs);
+    }
+    Some(body)
 }
 
 /// Build the upstream POST /videos body.
@@ -1020,17 +1038,51 @@ mod tests {
     #[test]
     fn builds_image_and_video_request_bodies() {
         assert_eq!(
-            image_request_body("img/one", "  a cat  "),
+            image_request_body("img/one", "  a cat  ", &[]),
             Some(json!({"model": "img/one", "prompt": "a cat"}))
         );
-        assert_eq!(image_request_body("img/one", "   "), None);
-        assert_eq!(image_request_body("  ", "a cat"), None);
+        assert_eq!(image_request_body("img/one", "   ", &[]), None);
+        assert_eq!(image_request_body("  ", "a cat", &[]), None);
         assert_eq!(
             video_request_body("vid/one", " a clip "),
             Some(json!({"model": "vid/one", "prompt": "a clip"}))
         );
         assert_eq!(video_request_body("vid/one", ""), None);
         assert_eq!(video_request_body("", "a clip"), None);
+    }
+
+    #[test]
+    fn image_request_body_includes_only_sanitized_references() {
+        let blank_refs = vec!["   ".to_string(), "".to_string()];
+        assert_eq!(
+            image_request_body("img/one", "a cat", &blank_refs),
+            Some(json!({"model": "img/one", "prompt": "a cat"}))
+        );
+        let refs = vec![
+            " data:image/png;base64,QUJD ".to_string(),
+            "data:image/png;base64,QUJD".to_string(),
+            "https://cdn.example/src.png".to_string(),
+            "   ".to_string(),
+        ];
+        assert_eq!(
+            image_request_body("img/one", "a cat", &refs),
+            Some(json!({
+                "model": "img/one",
+                "prompt": "a cat",
+                "input_references": [
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}},
+                    {"type": "image_url", "image_url": {"url": "https://cdn.example/src.png"}}
+                ]
+            }))
+        );
+        assert_eq!(
+            image_request_body("img/one", "  ", &["https://cdn.example/src.png".to_string()]),
+            None
+        );
+        assert_eq!(
+            image_request_body(" ", "a cat", &["https://cdn.example/src.png".to_string()]),
+            None
+        );
     }
 
     #[test]

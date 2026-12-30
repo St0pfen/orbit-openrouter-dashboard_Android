@@ -2764,6 +2764,24 @@ test('CreateLib.imageUrls: normalizes backend images and upstream data fallback'
   assert.deepEqual(CreateLib.imageUrls({ images: [] }), []);
 });
 
+test('CreateLib.imageReferences: trims, drops blanks, dedupes in order', () => {
+  assert.deepEqual(
+    CreateLib.imageReferences([
+      ' data:image/png;base64,QUJD ',
+      '',
+      '   ',
+      'https://a.example/1.png',
+      'data:image/png;base64,QUJD',
+      null,
+      42,
+      'https://a.example/1.png',
+    ]),
+    ['data:image/png;base64,QUJD', 'https://a.example/1.png']
+  );
+  assert.deepEqual(CreateLib.imageReferences([]), []);
+  assert.deepEqual(CreateLib.imageReferences(null), []);
+});
+
 test('CreateLib.isTerminalVideoStatus: only completed/failed/cancelled/expired are terminal', () => {
   for (const s of ['queued', 'in_progress', 'processing', 'pending', '', null]) {
     assert.equal(CreateLib.isTerminalVideoStatus(s), false, String(s));
