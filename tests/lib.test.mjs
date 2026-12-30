@@ -1960,3 +1960,64 @@ test('OptionsLib.insertSnippet: inserts at cursor and selects first placeholder'
   assert.equal(empty.text, 'x');
   assert.deepEqual([empty.start, empty.end], [1, 1]);
 });
+
+// ---- F6 web search helpers ----
+
+test('toolRequestBody: adds web search tools only when enabled and does not mutate base', () => {
+  const base = { model: 'm/one', messages: [{ role: 'user', content: 'hi' }], stream: true };
+  const on = ChatLib.toolRequestBody(base, true);
+  assert.deepEqual(on.tools, [{ type: 'openrouter:web_search' }]);
+  assert.equal(on.model, 'm/one');
+  assert.equal(base.tools, undefined);
+  const off = ChatLib.toolRequestBody({ ...base, tools: [{ type: 'other' }] }, false);
+  assert.equal(off.tools, undefined);
+  assert.equal(off.model, 'm/one');
+});
+
+test('modelSupportsTools: only gates when supported_parameters metadata exists', () => {
+  assert.equal(ChatLib.modelSupportsTools({ id: 'a' }), true);
+  assert.equal(ChatLib.modelSupportsTools({ id: 'a', supported_parameters: null }), true);
+  assert.equal(ChatLib.modelSupportsTools({ id: 'a', supported_parameters: ['tools', 'temperature'] }), true);
+  assert.equal(ChatLib.modelSupportsTools({ id: 'a', supported_parameters: ['temperature'] }), false);
+  assert.equal(ChatLib.modelSupportsTools(null), true);
+});
+
+test('toolCost: reads extra server tool cost from usage fields', () => {
+  assert.equal(ChatLib.toolCost({ cost_details: { web_search: 0.004 } }), 0.004);
+  assert.equal(ChatLib.toolCost({ cost_details: { web_search_cost: '0.01' } }), 0.01);
+  assert.equal(ChatLib.toolCost({ web_search_cost: 0.02 }), 0.02);
+  assert.equal(ChatLib.toolCost({ total_tokens: 5 }), null);
+  assert.equal(ChatLib.toolCost(null), null);
+});
+
+test('extractSources: normalizes url_citation annotations and citations, https only, deduped', () => {
+  const annotations = [
+    { type: 'url_citation', url_citation: { url: 'https://example.com/a', title: 'Example A' } },
+    { url: 'https://example.com/b', title: 'B' },
+    { url: 'http://insecure.example', title: 'No' },
+    { url: 'javascript:alert(1)', title: 'No' },
+    { url: 'https://user:pass@example.com/secret' },
+    { type: 'url_citation', url_citation: { url: 'https://example.com/a', title: 'Duplicate' } },
+  ];
+  assert.deepEqual(ChatLib.extractSources(annotations), [
+    { url: 'https://example.com/a', title: 'Example A' },
+    { url: 'https://example.com/b', title: 'B' },
+  ]);
+  assert.deepEqual(
+    ChatLib.extractSources({ citations: ['https://c.test/x', { url: 'https://d.test', title: 'D' }] }),
+    [
+      { url: 'https://c.test/x', title: '' },
+      { url: 'https://d.test', title: 'D' },
+    ]
+  );
+  assert.deepEqual(ChatLib.extractSources(null), []);
+});
+
+test('parseLine: delta annotations are surfaced', () => {
+  const line = 'data: {"id":"gen-1","choices":[{"delta":{"content":"Hi","annotations":[{"type":"url_citation","url_citation":{"url":"https://example.com","title":"Example"}}]}}]}';
+  const ev = SseLib.parseLine(line);
+  assert.equal(ev.type, 'delta');
+  assert.deepEqual(ev.annotations, [
+    { type: 'url_citation', url_citation: { url: 'https://example.com', title: 'Example' } },
+  ]);
+});

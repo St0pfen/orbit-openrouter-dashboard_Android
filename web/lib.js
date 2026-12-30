@@ -743,6 +743,22 @@ const StorageLib = {
 };
 
 const SseLib = {
+  // Pull annotations from a stream chunk (delta, message or top-level).
+  annotationsOf(ev) {
+    if (!ev || typeof ev !== 'object') return null;
+    const choice = ev.choices && ev.choices[0];
+    const delta = choice && choice.delta;
+    const message = choice && choice.message;
+    const found = [];
+    for (const holder of [delta, message, ev]) {
+      if (!holder || typeof holder !== 'object') continue;
+      for (const key of ['annotations', 'citations']) {
+        if (Array.isArray(holder[key]) && holder[key].length) found.push(...holder[key]);
+      }
+    }
+    return found.length ? found : null;
+  },
+
   // Parses one SSE line from a preview chat stream. Pure; returns null for
   // ignorable lines, malformed/truncated JSON, or `[DONE]` without payload.
   parseLine(line) {
@@ -758,11 +774,16 @@ const SseLib = {
       if (hasDetail) return { type: 'error', message: ev.error.message || String(ev.error) };
     }
     const choice = ev.choices && ev.choices[0];
-    if (!choice) return null;
+    if (!choice) {
+      const anns = SseLib.annotationsOf(ev);
+      return anns ? { type: 'annotations', annotations: anns } : null;
+    }
     const d = choice.delta || {};
     const out = { type: 'delta', id: ev.id || '', content: d.content || '', reasoning: d.reasoning || '' };
     if (choice.finish_reason != null) out.finish_reason = choice.finish_reason;
     if (ev.usage) out.usage = ev.usage;
+    const annotations = SseLib.annotationsOf(ev);
+    if (annotations) out.annotations = annotations;
     return out;
   },
 };
@@ -980,6 +1001,73 @@ const OptionsLib = {
     return { text, start: caret, end: caret };
   },
 };
+
+Object.assign(ChatLib, {
+  // OpenRouter server-tool entry for web search, or null when disabled.
+  toolOptions(webSearch) {
+    return webSearch ? [{ type: 'openrouter:web_search' }] : null;
+  },
+
+  // Copy a chat request body and attach the server tools array when enabled.
+  toolRequestBody(base, webSearch) {
+    const body = { ...(base || {}) };
+    const tools = this.toolOptions(webSearch);
+    if (tools) body.tools = tools;
+    else delete body.tools;
+    return body;
+  },
+
+  // Model metadata gates the toggle only when supported_parameters is known.
+  modelSupportsTools(model) {
+    if (!model || !Array.isArray(model.supported_parameters)) return true;
+    return model.supported_parameters.includes('tools');
+  },
+
+  // Extra server-tool cost from usage, when the upstream reports one.
+  toolCost(usage) {
+    if (!usage || typeof usage !== 'object') return null;
+    const cd = usage.cost_details && typeof usage.cost_details === 'object' ? usage.cost_details : {};
+    const candidates = [
+      cd.web_search, cd.web_search_cost, cd.server_tool_cost, cd.tool_cost,
+      usage.web_search_cost, usage.tool_cost,
+    ];
+    for (const v of candidates) {
+      if (v == null || v === '' || typeof v === 'boolean') continue;
+      const n = Number(v);
+      if (Number.isFinite(n)) return n;
+    }
+    return null;
+  },
+
+  // Normalize url_citation annotations / citations into safe https sources.
+  // Accepts an annotations array or an object carrying annotations/citations.
+  extractSources(input) {
+    const lists = [];
+    if (Array.isArray(input)) lists.push(input);
+    else if (input && typeof input === 'object') {
+      for (const key of ['annotations', 'citations', 'sources']) {
+        if (Array.isArray(input[key])) lists.push(input[key]);
+      }
+    }
+    const seen = new Map();
+    for (const list of lists) {
+      for (const item of list) {
+        let raw = item;
+        if (item && typeof item === 'object' && item.url_citation && typeof item.url_citation === 'object') {
+          raw = item.url_citation;
+        }
+        if (typeof raw === 'string') raw = { url: raw };
+        if (!raw || typeof raw !== 'object') continue;
+        const url = MDLib.safeUrl(raw.url);
+        if (!url) continue;
+        const title = typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim() : '';
+        if (!seen.has(url)) seen.set(url, title);
+        else if (!seen.get(url) && title) seen.set(url, title);
+      }
+    }
+    return Array.from(seen, ([url, title]) => ({ url, title }));
+  },
+});
 
 const StreamLib = {
   // True when an assistant message already holds visible streamed output.
