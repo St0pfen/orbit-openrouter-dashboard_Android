@@ -2,6 +2,11 @@ const $ = (s) => document.querySelector(s);
 const TOKEN_KEY = 'orm.token', CONV_KEY = 'orm.convs', CUR_KEY = 'orm.cur', MODEL_KEY = 'orm.model', LOG_KEY = 'orm.logs', FAVS_KEY = 'orm.favs', WEB_KEY = 'orm.websearch';
 const BUDGET_KEY = 'orm.budget', BUDGET_LEVEL_KEY = 'orm.budgetLevel', FREEQ_KEY = 'orm.freeq';
 const SYS_KEY = 'orm.sys', PROMPTS_KEY = 'orm.prompts';
+const MODELS_CACHE_KEY = 'orm.cache.models', KEY_CACHE_KEY = 'orm.cache.key';
+const CREDITS_CACHE_KEY = 'orm.cache.credits', ACTIVITY_CACHE_KEY = 'orm.cache.activity';
+const MODELS_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const KEY_CACHE_TTL_MS = 5 * 60 * 1000;
+const CREDITS_CACHE_TTL_MS = 5 * 60 * 1000;
 // Built-in parameter presets applied to the current chat's c.params.
 const PARAM_PRESETS = [
   { name: 'Reset', params: null },
@@ -36,8 +41,16 @@ const endpointCache = new Map();
 let keyFetchedAt = 0, keyRetryAt = 0, keyAttempt = 0, keyInFlight = null;
 const KEY_TTL_MS = 30000;
 let activityDays = 30, activityModel = '', lastActivityRows = null, activityFetchedAt = null;
-let activitySeq = 0, activityError = null;
+let activitySeq = 0, activityError = null, activityCachedAt = 0;
+let modelsCachedAt = 0, keyCachedAt = 0;
 const ACTIVITY_TTL_MS = 5 * 60 * 1000;
+{
+  const cached = CacheLib.cacheGet(localStorage, ACTIVITY_CACHE_KEY, Date.now(), ACTIVITY_TTL_MS);
+  if (cached && Array.isArray(cached.data)) {
+    lastActivityRows = cached.data;
+    activityFetchedAt = new Date(cached.fetchedAt);
+  }
+}
 let meta = MetaLib.initialMeta(typeof navigator === 'undefined' ? true : navigator.onLine !== false);
 const TAURI = !!(window.__TAURI__ && window.__TAURI__.core);
 const invoke = TAURI ? window.__TAURI__.core.invoke : null;
@@ -275,6 +288,12 @@ function setModelLabel() {
   if (!btn) return;
   syncWebToggle();
   if (meta.modelsStatus === 'error' && meta.modelsError) {
+    if (modelsCachedAt && models.length) {
+      const cm = models.find((x) => x.id === model);
+      btn.textContent = (cm ? cm.name : model || 'Choose model') + ' (cached) ▾';
+      btn.title = 'offline — cached ' + CacheLib.formatCachedTime(modelsCachedAt);
+      return;
+    }
     const offline = meta.modelsError.kind === 'offline';
     btn.textContent = (offline ? 'Offline' : 'Models failed') + ' — retry ▾';
     btn.title = meta.modelsError.message || '';
@@ -294,6 +313,7 @@ function renderCredit(k) {
   chip.textContent = '$' + Number(k.usage_daily || 0).toFixed(2) + ' today';
   const lim = k.limit != null && k.limit_remaining != null;
   chip.title = lim ? `$${Number(k.limit_remaining).toFixed(2)} left of $${Number(k.limit).toFixed(2)}` : 'no spend limit';
+  if (keyCachedAt) chip.title = 'offline — cached ' + CacheLib.formatCachedTime(keyCachedAt) + ' · ' + chip.title;
   chip.onclick = null;
   chip.hidden = false;
 }
@@ -317,9 +337,32 @@ function setCreditChip() {
   }
   chip.hidden = true;
 }
+function syncOfflineBanner() {
+  const el = $('#offlineBanner');
+  if (!el) return;
+  const ts = Math.max(modelsCachedAt || 0, keyCachedAt || 0);
+  if (!ts) {
+    el.hidden = true;
+    el.textContent = '';
+    return;
+  }
+  el.textContent = 'offline — cached ' + CacheLib.formatCachedTime(ts);
+  const retry = document.createElement('button');
+  retry.type = 'button';
+  retry.className = 'offline-retry';
+  retry.textContent = 'Retry';
+  retry.onclick = () => {
+    loadMeta();
+    if (sheet.open && sheetMode === 'credits') renderCredits($('#sheetBody'));
+    else if (sheet.open && sheetMode === 'activity') renderActivity($('#sheetBody'), true);
+  };
+  el.append(' ', retry);
+  el.hidden = false;
+}
 function syncHeader() {
   setModelLabel();
   setCreditChip();
+  syncOfflineBanner();
 }
 function syncModelsUi() {
   syncHeader();
@@ -344,6 +387,16 @@ async function refreshKey(opts) {
       else k = await fetchJson('/api/key');
     } catch (e) {
       let err = MetaLib.classifyError(e, meta.online);
+      if (err.kind === 'offline') {
+        const cached = CacheLib.cacheGet(localStorage, KEY_CACHE_KEY, Date.now(), KEY_CACHE_TTL_MS);
+        if (cached && cached.data) {
+          keyCachedAt = cached.fetchedAt;
+          meta = MetaLib.reduceMeta(meta, { type: 'key-ok', key: cached.data });
+          syncHeader();
+          checkBudgetFromKey();
+          return;
+        }
+      }
       if (err.kind === 'rate_limit') {
         const ra = err.retryAfterMs != null
           ? err.retryAfterMs
@@ -364,6 +417,8 @@ async function refreshKey(opts) {
     keyFetchedAt = Date.now();
     keyAttempt = 0;
     keyRetryAt = 0;
+    keyCachedAt = 0;
+    CacheLib.cacheSet(localStorage, KEY_CACHE_KEY, CacheLib.sanitizeKeyInfo(k), keyFetchedAt);
     meta = MetaLib.reduceMeta(meta, { type: 'key-ok', key: k });
     syncHeader();
     checkBudgetFromKey();
@@ -391,18 +446,41 @@ async function loadMeta() {
   if (mr.status === 'fulfilled') {
     models = Array.isArray(mr.value) ? mr.value : [];
     if (!model || !models.some((m) => m.id === model)) { model = models[0] ? models[0].id : ''; save(); }
+    modelsCachedAt = 0;
+    CacheLib.cacheSet(localStorage, MODELS_CACHE_KEY, models, Date.now());
     meta = MetaLib.reduceMeta(meta, { type: 'models-ok', models });
   } else {
     const err = MetaLib.classifyError(mr.reason, meta.online);
+    if (err.kind === 'offline') {
+      const cached = CacheLib.cacheGet(localStorage, MODELS_CACHE_KEY, Date.now(), MODELS_CACHE_TTL_MS);
+      if (cached && Array.isArray(cached.data) && cached.data.length) {
+        models = cached.data;
+        if (!model || !models.some((m) => m.id === model)) { model = models[0] ? models[0].id : ''; save(); }
+        modelsCachedAt = cached.fetchedAt;
+      }
+    }
     meta = MetaLib.reduceMeta(meta, { type: 'models-error', error: err });
     if (err.kind === 'auth') auth = true;
   }
   if (kr.status === 'fulfilled') {
+    keyCachedAt = 0;
+    CacheLib.cacheSet(localStorage, KEY_CACHE_KEY, CacheLib.sanitizeKeyInfo(kr.value), Date.now());
     meta = MetaLib.reduceMeta(meta, { type: 'key-ok', key: kr.value });
   } else {
     const err = MetaLib.classifyError(kr.reason, meta.online);
-    meta = MetaLib.reduceMeta(meta, { type: 'key-error', error: err });
-    if (err.kind === 'auth') auth = true;
+    let usedCache = false;
+    if (err.kind === 'offline') {
+      const cached = CacheLib.cacheGet(localStorage, KEY_CACHE_KEY, Date.now(), KEY_CACHE_TTL_MS);
+      if (cached && cached.data) {
+        keyCachedAt = cached.fetchedAt;
+        meta = MetaLib.reduceMeta(meta, { type: 'key-ok', key: cached.data });
+        usedCache = true;
+      }
+    }
+    if (!usedCache) {
+      meta = MetaLib.reduceMeta(meta, { type: 'key-error', error: err });
+      if (err.kind === 'auth') auth = true;
+    }
   }
   syncModelsUi();
   checkBudgetFromKey();
@@ -417,7 +495,7 @@ function applyMode() {
   $('#tokenInput').placeholder = 'sk-or-…';
 }
 function setAppInert(on) {
-  for (const sel of ['#appHeader', '#chat', '#pending', '#notice', '#appFooter']) {
+  for (const sel of ['#appHeader', '#offlineBanner', '#chat', '#pending', '#notice', '#appFooter']) {
     const el = $(sel);
     if (el) el.inert = on;
   }
@@ -541,8 +619,12 @@ function fillSheet() {
     }
     if (meta.modelsStatus === 'error' && meta.modelsError) {
       const err = meta.modelsError;
-      const prefix = err.kind === 'offline' ? 'You appear to be offline. ' : '';
-      body.append(errNote((prefix + 'Could not load models. ' + (err.message || '')).trim()));
+      if (modelsCachedAt && models.length) {
+        body.append(div('sheet-note cached-note', 'offline — cached ' + CacheLib.formatCachedTime(modelsCachedAt)));
+      } else {
+        const prefix = err.kind === 'offline' ? 'You appear to be offline. ' : '';
+        body.append(errNote((prefix + 'Could not load models. ' + (err.message || '')).trim()));
+      }
       const retry = document.createElement('button');
       retry.className = 'row retry-btn';
       retry.textContent = 'Retry';
@@ -1041,6 +1123,49 @@ async function renderEndpoints(body) {
   }
 }
 
+async function paintCredits(body, c, k, cachedAt) {
+  const total = Number(c.total_credits || 0), used = Number(c.total_usage || 0);
+  if (cachedAt) {
+    body.append(div('sheet-note cached-note', 'offline — cached ' + CacheLib.formatCachedTime(cachedAt)));
+    const retry = document.createElement('button');
+    retry.className = 'row retry-btn';
+    retry.textContent = 'Retry';
+    retry.onclick = () => renderCredits(body);
+    body.append(retry);
+  }
+  body.append(div('credits-big', '$' + (total - used).toFixed(2)));
+  body.append(div('sheet-note', 'remaining'));
+  body.append(barEl(total > 0 ? ((total - used) / total) * 100 : 0));
+  body.append(div('kv-line', 'used ' + money(used, 2) + ' / total ' + money(total, 2)));
+  body.append(div(
+    'kv-line',
+    'today ' + money(k.usage_daily, 2) + ' · week ' + money(k.usage_weekly, 2) + ' · month ' + money(k.usage_monthly, 2)
+  ));
+  const limitLine = k.limit != null
+    ? 'key limit ' + money(k.limit, 2) + (k.limit_remaining != null ? ' · ' + money(k.limit_remaining, 2) + ' left' : '')
+    : 'key limit: none';
+  body.append(div('kv-line', limitLine));
+  const keyType = k.is_provisioning_key ? 'provisioning' : k.is_management_key ? 'management' : 'inference';
+  const tier = k.is_free_tier === true ? 'free' : k.is_free_tier === false ? 'paid' : '—';
+  const byok = k.include_byok_in_limit === true ? 'yes' : k.include_byok_in_limit === false ? 'no' : '—';
+  const card = div('account-card');
+  card.append(
+    div('kv-line', 'key: ' + dash(k.label)),
+    div('kv-line', 'type: ' + keyType + ' · tier: ' + tier),
+    div('kv-line', 'limit reset: ' + dash(k.limit_reset) + ' · expires: ' + dash(k.expires_at)),
+    div('kv-line', 'BYOK in limit: ' + byok)
+  );
+  if (k.byok_usage_daily != null || k.byok_usage_weekly != null || k.byok_usage_monthly != null) {
+    card.append(div(
+      'kv-line',
+      'BYOK usage: today ' + money(k.byok_usage_daily, 2) + ' · week ' + money(k.byok_usage_weekly, 2) +
+        ' · month ' + money(k.byok_usage_monthly, 2)
+    ));
+  }
+  body.append(card);
+  await renderBudgetCard(body);
+}
+
 async function renderCredits(body) {
   body.append(div('sheet-note', 'Loading…'));
   try {
@@ -1051,42 +1176,23 @@ async function renderCredits(body) {
       [c, k] = await Promise.all([fetchJson('/api/credits'), fetchJson('/api/key')]);
     }
     if (sheetMode !== 'credits') return;
+    CacheLib.cacheSet(localStorage, CREDITS_CACHE_KEY, {
+      credits: c,
+      key: CacheLib.sanitizeKeyInfo(k),
+    }, Date.now());
     body.innerHTML = '';
-    const total = Number(c.total_credits || 0), used = Number(c.total_usage || 0);
-    body.append(div('credits-big', '$' + (total - used).toFixed(2)));
-    body.append(div('sheet-note', 'remaining'));
-    body.append(barEl(total > 0 ? ((total - used) / total) * 100 : 0));
-    body.append(div('kv-line', 'used ' + money(used, 2) + ' / total ' + money(total, 2)));
-    body.append(div(
-      'kv-line',
-      'today ' + money(k.usage_daily, 2) + ' · week ' + money(k.usage_weekly, 2) + ' · month ' + money(k.usage_monthly, 2)
-    ));
-    const limitLine = k.limit != null
-      ? 'key limit ' + money(k.limit, 2) + (k.limit_remaining != null ? ' · ' + money(k.limit_remaining, 2) + ' left' : '')
-      : 'key limit: none';
-    body.append(div('kv-line', limitLine));
-    const keyType = k.is_provisioning_key ? 'provisioning' : k.is_management_key ? 'management' : 'inference';
-    const tier = k.is_free_tier === true ? 'free' : k.is_free_tier === false ? 'paid' : '—';
-    const byok = k.include_byok_in_limit === true ? 'yes' : k.include_byok_in_limit === false ? 'no' : '—';
-    const card = div('account-card');
-    card.append(
-      div('kv-line', 'key: ' + dash(k.label)),
-      div('kv-line', 'type: ' + keyType + ' · tier: ' + tier),
-      div('kv-line', 'limit reset: ' + dash(k.limit_reset) + ' · expires: ' + dash(k.expires_at)),
-      div('kv-line', 'BYOK in limit: ' + byok)
-    );
-    if (k.byok_usage_daily != null || k.byok_usage_weekly != null || k.byok_usage_monthly != null) {
-      card.append(div(
-        'kv-line',
-        'BYOK usage: today ' + money(k.byok_usage_daily, 2) + ' · week ' + money(k.byok_usage_weekly, 2) +
-          ' · month ' + money(k.byok_usage_monthly, 2)
-      ));
-    }
-    body.append(card);
-    await renderBudgetCard(body);
+    await paintCredits(body, c, k, 0);
   } catch (e) {
     if (sheetMode !== 'credits') return;
     body.innerHTML = '';
+    const offline = MetaLib.classifyError(e, meta.online).kind === 'offline';
+    if (offline) {
+      const cached = CacheLib.cacheGet(localStorage, CREDITS_CACHE_KEY, Date.now(), CREDITS_CACHE_TTL_MS);
+      if (cached && cached.data && cached.data.credits && cached.data.key) {
+        await paintCredits(body, cached.data.credits, cached.data.key, cached.fetchedAt);
+        return;
+      }
+    }
     const status = Number(e && e.status);
     const msg = status === 403 ? 'credits require admin/management key' : String((e && e.message) || e);
     body.append(errNote(msg));
@@ -1182,16 +1288,26 @@ async function renderActivity(body, force) {
     if (seq !== activitySeq || sheetMode !== 'activity') return;
     lastActivityRows = Array.isArray(rows) ? rows : [];
     activityFetchedAt = new Date();
+    activityCachedAt = 0;
     activityError = null;
+    CacheLib.cacheSet(localStorage, ACTIVITY_CACHE_KEY, lastActivityRows, activityFetchedAt.getTime());
     paintActivity(body);
   } catch (e) {
     if (seq !== activitySeq || sheetMode !== 'activity') return;
     const msg = String((e && e.message) || e);
-    activityError = msg;
     if (lastActivityRows !== null) {
-      // Refresh failed: keep the previously loaded rows and show the error.
+      // Refresh failed: keep the previously loaded rows instead of an empty view.
+      const offline = MetaLib.classifyError(e, meta.online).kind === 'offline';
+      if (offline) {
+        activityCachedAt = activityFetchedAt ? activityFetchedAt.getTime() : Date.now();
+        activityError = null;
+      } else {
+        activityCachedAt = 0;
+        activityError = msg;
+      }
       paintActivity(body);
     } else {
+      activityError = msg;
       body.innerHTML = '';
       body.append(div('sheet-note err', msg));
     }
@@ -1242,6 +1358,14 @@ function paintActivity(body) {
       'activity-updated',
       'Updated ' + p(activityFetchedAt.getUTCHours()) + ':' + p(activityFetchedAt.getUTCMinutes()) + ' UTC'
     ));
+  }
+  const staleNow = activityFetchedAt
+    ? ActivityLib.needsRefresh(activityFetchedAt.getTime(), Date.now(), ACTIVITY_TTL_MS)
+    : false;
+  if (activityCachedAt) {
+    body.append(div('sheet-note cached-note', 'offline — cached ' + CacheLib.formatCachedTime(activityCachedAt)));
+  } else if (staleNow) {
+    body.append(div('sheet-note cached-note', 'cached — updating…'));
   }
   if (activityError) body.append(div('sheet-note err', activityError));
   body.append(div('sheet-note', 'Activity covers completed UTC days — today (UTC) may still be missing.'));
