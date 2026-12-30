@@ -87,6 +87,16 @@ async fn mock_chat(State(()): State<()>, h: HeaderMap, Json(body): Json<Value>) 
         }))
         .into_response();
     }
+    if body["model"] == "check-opts" {
+        return Json(json!({
+            "temperature": body["temperature"],
+            "top_p": body["top_p"],
+            "max_completion_tokens": body["max_completion_tokens"],
+            "seed": body["seed"],
+            "reasoning": body["reasoning"]
+        }))
+        .into_response();
+    }
     if body["model"] == "bad" {
         return (
             StatusCode::BAD_REQUEST,
@@ -387,6 +397,41 @@ async fn chat_forwards_session_id_and_omits_blank() {
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(body_json(resp).await, json!({ "session_id": expected }));
     }
+}
+
+#[tokio::test]
+async fn chat_forwards_optional_params() {
+    let app = test_app().await;
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/chat")
+        .header("x-access-token", TOKEN)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "model": "check-opts",
+                "messages": [{"role": "user", "content": "hi"}],
+                "temperature": 0.7,
+                "top_p": 0.8,
+                "max_completion_tokens": 99,
+                "seed": 12345,
+                "reasoning_effort": "medium"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(resp).await,
+        json!({
+            "temperature": 0.7,
+            "top_p": 0.8,
+            "max_completion_tokens": 99,
+            "seed": 12345,
+            "reasoning": {"effort": "medium"}
+        })
+    );
 }
 
 #[tokio::test]

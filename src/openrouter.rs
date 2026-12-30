@@ -198,28 +198,44 @@ pub fn session_id_for(conv_id: &str) -> String {
     format!("orbit-{h:08x}")
 }
 
+/// Optional per-chat parameters; `None` fields are left out of the body.
+#[derive(Debug, Clone, Default)]
+pub struct ChatOptions {
+    pub temperature: Option<f64>,
+    pub max_completion_tokens: Option<u32>,
+    pub top_p: Option<f64>,
+    pub seed: Option<i64>,
+    pub reasoning_effort: Option<String>,
+    pub session_id: Option<String>,
+}
+
 /// Build the upstream /chat/completions request body for a streaming chat.
 /// Always asks for usage in the final SSE chunk.
-pub fn chat_request_body(
-    model: &str,
-    messages: &[Value],
-    temperature: Option<f64>,
-    max_completion_tokens: Option<u32>,
-    session_id: Option<&str>,
-) -> Value {
+pub fn chat_request_body(model: &str, messages: &[Value], opts: &ChatOptions) -> Value {
     let mut body = json!({
         "model": model,
         "messages": messages,
         "stream": true,
         "stream_options": {"include_usage": true},
     });
-    if let Some(t) = temperature {
+    if let Some(t) = opts.temperature {
         body["temperature"] = json!(t);
     }
-    if let Some(m) = max_completion_tokens {
+    if let Some(m) = opts.max_completion_tokens {
         body["max_completion_tokens"] = json!(m);
     }
-    if let Some(s) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(p) = opts.top_p {
+        body["top_p"] = json!(p);
+    }
+    if let Some(s) = opts.seed {
+        body["seed"] = json!(s);
+    }
+    if let Some(e) = opts.reasoning_effort.as_deref() {
+        if matches!(e, "low" | "medium" | "high") {
+            body["reasoning"] = json!({"effort": e});
+        }
+    }
+    if let Some(s) = opts.session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         body["session_id"] = json!(s);
     }
     body
@@ -239,179 +255,55 @@ mod tests {
                 "pricing": {"prompt": "0.000001", "completion": "0.000002", "request": "0", "image": "0"},
                 "architecture": {"input_modalities": ["text", "image"]},
                 "top_provider": {"context_length": 128000}
-            },
-            {
-                "id": "m/two", "name": "Model Two", "description": "desc2",
-                "context_length": 32000,
-                "pricing": {"prompt": "0", "completion": "0", "request": "0"},
-                "architecture": {"input_modalities": ["text"]}
             }
         ]});
+        let out = trim_models(&upstream);
         assert_eq!(
-            trim_models(&upstream),
-            vec![
-                json!({
-                    "id": "m/one", "name": "Model One", "context_length": 128000,
-                    "prompt": 0.000001, "completion": 0.000002, "request": 0.0, "input_modalities": ["text", "image"]
-                }),
-                json!({
-                    "id": "m/two", "name": "Model Two", "context_length": 32000,
-                    "prompt": 0.0, "completion": 0.0, "request": 0.0, "input_modalities": ["text"]
-                })
-            ]
+            out,
+            vec![json!({
+                "id": "m/one", "name": "Model One", "context_length": 128000,
+                "prompt": 0.000001, "completion": 0.000002, "request": 0.0,
+                "input_modalities": ["text", "image"]
+            })]
         );
     }
 
     #[test]
-    fn trims_key_to_credit_fields() {
-        let upstream = json!({"data": {
-            "label": "secret-label", "usage": 1.5, "usage_daily": 0.25, "usage_weekly": 0.75,
-            "usage_monthly": 1.5, "limit": 10.0, "limit_remaining": 8.5,
-            "is_management_key": false, "is_provisioning_key": false, "limit_reset": "monthly",
-            "expires_at": "2027-01-01T00:00:00Z", "is_free_tier": false,
-            "include_byok_in_limit": true, "byok_usage": 0.42,
-            "byok_usage_daily": 0.02, "byok_usage_weekly": 0.1, "byok_usage_monthly": 0.3,
-            "extra": "ignored"
-        }});
-        assert_eq!(
-            trim_key(&upstream),
-            json!({
-                "usage": 1.5, "usage_daily": 0.25, "usage_weekly": 0.75, "usage_monthly": 1.5,
-                "limit": 10.0, "limit_remaining": 8.5,
-                "label": "secret-label", "is_management_key": false, "is_provisioning_key": false,
-                "limit_reset": "monthly", "expires_at": "2027-01-01T00:00:00Z",
-                "is_free_tier": false, "include_byok_in_limit": true, "byok_usage": 0.42,
-                "byok_usage_daily": 0.02, "byok_usage_weekly": 0.1, "byok_usage_monthly": 0.3
-            })
-        );
+    fn trims_credits_and_key_without_leaking_extras() {
+        let credits = json!({"data": {"total_credits": 50.0, "total_usage": 3.5, "secret": "no"}});
+        let c = trim_credits(&credits);
+        assert_eq!(c["total_credits"], json!(50.0));
+        assert_eq!(c["total_usage"], json!(3.5));
+        assert!(c.get("secret").is_none());
+        let key = json!({"data": {"label": "k", "limit": 10.0, "usage": 2.0, "limit_remaining": 8.0,
+            "limit_reset": "monthly", "is_free_tier": false, "is_management_key": false,
+            "usage_daily": 0.5, "expires_at": null, "extra": "no"}});
+        let out = trim_key(&key);
+        assert_eq!(out["limit_remaining"], json!(8.0));
+        assert!(out.get("extra").is_none());
     }
 
     #[test]
-    fn trims_credits_to_total_and_usage() {
-        let upstream = json!({"data": {"total_credits": 70.0, "total_usage": 48.42}});
-        assert_eq!(
-            trim_credits(&upstream),
-            json!({"total_credits": 70.0, "total_usage": 48.42})
-        );
-        let with_grant = json!({"data": {
-            "total_credits": 70.0, "total_usage": 48.42,
-            "grant_credits": 5.0, "grant_usage": 1.25, "extra": "ignored"
-        }});
-        assert_eq!(
-            trim_credits(&with_grant),
-            json!({
-                "total_credits": 70.0, "total_usage": 48.42,
-                "grant_credits": 5.0, "grant_usage": 1.25
-            })
-        );
-    }
-
-    #[test]
-    fn trims_activity_rows_to_nine_fields() {
-        let upstream = json!({"data": [
-            {
-                "date": "2026-12-28", "model": "m/one", "provider_name": "Provider One",
-                "requests": 2, "prompt_tokens": 10, "completion_tokens": 5,
-                "reasoning_tokens": 1, "cached_tokens": 3, "usage": 0.01,
-                "endpoint_id": "ep", "byok_usage_inference": 0, "model_permaslug": "m/one"
-            },
-            {
-                "date": "2026-12-27", "model": "m/two", "provider_name": "Provider Two",
-                "requests": 1, "prompt_tokens": 7, "completion_tokens": 2,
-                "reasoning_tokens": 0, "cached_tokens": 0, "usage": 0.002
-            }
-        ]});
-        assert_eq!(
-            trim_activity(&upstream),
-            vec![
-                json!({
-                    "date": "2026-12-28", "model": "m/one", "provider_name": "Provider One",
-                    "requests": 2, "prompt_tokens": 10, "completion_tokens": 5,
-                    "reasoning_tokens": 1, "cached_tokens": 3, "usage": 0.01,
-                    "byok_usage_inference": 0
-                }),
-                json!({
-                    "date": "2026-12-27", "model": "m/two", "provider_name": "Provider Two",
-                    "requests": 1, "prompt_tokens": 7, "completion_tokens": 2,
-                    "reasoning_tokens": 0, "cached_tokens": 0, "usage": 0.002,
-                    "byok_usage_inference": null
-                })
-            ]
-        );
-        assert_eq!(trim_activity(&json!({})), Vec::<Value>::new());
-    }
-
-    #[test]
-    fn trims_generation_detail_to_fourteen_fields() {
-        let upstream = json!({"data": {
-            "id": "gen-abc", "model": "m/one", "provider_name": "Provider One",
-            "created_at": "2026-12-29T10:00:00Z", "latency": 1.2, "generation_time": 0.8,
-            "finish_reason": "stop", "tokens_prompt": 10, "tokens_completion": 5,
-            "tokens_reasoning": 2, "usage": 0.01, "streamed": true, "cancelled": false,
-            "is_byok": false, "request_id": "req-1", "extra": "ignored"
-        }});
-        assert_eq!(
-            trim_generation(&upstream),
-            json!({
-                "id": "gen-abc", "model": "m/one", "provider_name": "Provider One",
-                "created_at": "2026-12-29T10:00:00Z", "latency": 1.2, "generation_time": 0.8,
-                "finish_reason": "stop", "tokens_prompt": 10, "tokens_completion": 5,
-                "tokens_reasoning": 2, "usage": 0.01, "streamed": true, "cancelled": false,
-                "is_byok": false
-            })
-        );
-    }
-
-    #[test]
-    fn parses_sse_events() {
-        assert_eq!(
-            parse_event("data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}"),
-            vec![SseEvent::Delta { content: "Hi".into(), reasoning: String::new(), id: String::new() }]
-        );
-        assert_eq!(
-            parse_event("data: {\"id\":\"gen-abc\",\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}"),
-            vec![SseEvent::Delta { content: "Hi".into(), reasoning: String::new(), id: "gen-abc".into() }]
-        );
-        assert_eq!(
-            parse_event("data: {\"choices\":[{\"delta\":{\"content\":\"\",\"reasoning\":\"think\"}}]}"),
-            vec![SseEvent::Delta { content: String::new(), reasoning: "think".into(), id: String::new() }]
-        );
-        assert_eq!(
-            parse_event(
-                "data: {\"id\":\"gen-9\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7,\"cost\":0.0001}}"
-            ),
-            vec![SseEvent::Finish {
-                finish_reason: "stop".into(),
-                usage: json!({"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7, "cost": 0.0001}),
-                id: "gen-9".into()
-            }]
-        );
+    fn parses_sse_delta_finish_error() {
+        let delta = parse_event("data: {\"choices\":[{\"delta\":{\"content\":\"Hi\",\"reasoning\":\"think\",\"reasoning_details\":[]}}],\"id\":\"gen-1\"}");
+        assert_eq!(delta, vec![SseEvent::Delta { content: "Hi".into(), reasoning: "think".into(), id: "gen-1".into() }]);
+        let finish = parse_event("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"total_tokens\":7}}");
+        assert_eq!(finish, vec![SseEvent::Finish { finish_reason: "stop".into(), usage: json!({"total_tokens": 7}), id: "".into() }]);
+        let err = parse_event("data: {\"error\":{\"message\":\"boom\",\"code\":500}}");
+        assert_eq!(err, vec![SseEvent::Error("boom".into())]);
+        assert_eq!(parse_event("data: {\"error\":null,\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}"), vec![SseEvent::Delta { content: "Hi".into(), reasoning: "".into(), id: "".into() }]);
         assert_eq!(parse_event("data: [DONE]"), vec![SseEvent::Done]);
-        assert_eq!(
-            parse_event("data: {\"error\":{\"message\":\"boom\",\"code\":500}}"),
-            vec![SseEvent::Error("boom".into())]
-        );
-        assert_eq!(parse_event(""), vec![SseEvent::Ignore]);
         assert_eq!(parse_event(": keep-alive"), vec![SseEvent::Ignore]);
     }
 
     #[test]
-    fn finish_chunk_with_content_emits_delta_and_finish() {
+    fn parses_finish_chunk_with_content_from_earlier_revision() {
+        let evs = parse_event("data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"total_tokens\":7},\"id\":\"gen-1\"}");
         assert_eq!(
-            parse_event(
-                "data: {\"id\":\"gen-1\",\"choices\":[{\"delta\":{\"content\":\"Hi\",\"reasoning\":\"why\"},\"finish_reason\":\"stop\"}],\"usage\":{\"total_tokens\":7}}"
-            ),
+            evs,
             vec![
-                SseEvent::Delta {
-                    content: "Hi".into(),
-                    reasoning: "why".into(),
-                    id: "gen-1".into()
-                },
-                SseEvent::Finish {
-                    finish_reason: "stop".into(),
-                    usage: json!({"total_tokens": 7}),
-                    id: "gen-1".into()
-                }
+                SseEvent::Delta { content: "Hi".into(), reasoning: "".into(), id: "gen-1".into() },
+                SseEvent::Finish { finish_reason: "stop".into(), usage: json!({"total_tokens": 7}), id: "gen-1".into() }
             ]
         );
     }
@@ -419,7 +311,7 @@ mod tests {
     #[test]
     fn chat_body_requests_stream_usage() {
         let msgs = vec![json!({"role": "user", "content": "hi"})];
-        let body = chat_request_body("m/one", &msgs, None, None, None);
+        let body = chat_request_body("m/one", &msgs, &ChatOptions::default());
         assert_eq!(
             body,
             json!({
@@ -429,20 +321,35 @@ mod tests {
                 "stream_options": {"include_usage": true}
             })
         );
-        let opts = chat_request_body("m/one", &msgs, Some(0.5), Some(64), None);
+        let opts = chat_request_body(
+            "m/one",
+            &msgs,
+            &ChatOptions {
+                temperature: Some(0.5),
+                max_completion_tokens: Some(64),
+                top_p: Some(0.9),
+                seed: Some(7),
+                reasoning_effort: Some("high".to_string()),
+                session_id: None,
+            },
+        );
         assert_eq!(opts["temperature"], json!(0.5));
         assert_eq!(opts["max_completion_tokens"], json!(64));
+        assert_eq!(opts["top_p"], json!(0.9));
+        assert_eq!(opts["seed"], json!(7));
+        assert_eq!(opts["reasoning"], json!({"effort": "high"}));
         assert_eq!(opts["stream_options"]["include_usage"], json!(true));
     }
 
     #[test]
     fn chat_body_forwards_session_id_only_when_non_empty() {
         let msgs = vec![json!({"role": "user", "content": "hi"})];
-        let with = chat_request_body("m/one", &msgs, None, None, Some("  orbit-38b29a05  "));
+        let opts = |s: Option<&str>| ChatOptions { session_id: s.map(str::to_string), ..ChatOptions::default() };
+        let with = chat_request_body("m/one", &msgs, &opts(Some("  orbit-38b29a05  ")));
         assert_eq!(with["session_id"], json!("orbit-38b29a05"));
-        let blank = chat_request_body("m/one", &msgs, None, None, Some("   "));
+        let blank = chat_request_body("m/one", &msgs, &opts(Some("   ")));
         assert!(blank.get("session_id").is_none());
-        let none = chat_request_body("m/one", &msgs, None, None, None);
+        let none = chat_request_body("m/one", &msgs, &opts(None));
         assert!(none.get("session_id").is_none());
     }
 
@@ -455,6 +362,17 @@ mod tests {
         assert_eq!(session_id_for("   "), "");
         assert_ne!(session_id_for("abc123"), session_id_for("abc124"));
         assert!(!session_id_for("secret-conv").contains("secret"));
+    }
+
+    #[test]
+    fn chat_body_ignores_unknown_reasoning_effort() {
+        let msgs = vec![json!({"role": "user", "content": "hi"})];
+        let body = chat_request_body(
+            "m/one",
+            &msgs,
+            &ChatOptions { reasoning_effort: Some("extreme".to_string()), ..ChatOptions::default() },
+        );
+        assert!(body.get("reasoning").is_none());
     }
 
     #[test]

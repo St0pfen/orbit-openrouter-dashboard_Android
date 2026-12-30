@@ -6,7 +6,7 @@ import path from 'node:path';
 
 const require = createRequire(import.meta.url);
 const here = path.dirname(fileURLToPath(import.meta.url));
-const { A11yLib, ActivityLib, BackLib, BudgetLib, ChatLib, FormatLib, FreeQuotaLib, ImageLib, LogLib, MDLib, MetaLib, ModelLib, RateLib, SseLib, StorageLib, StreamLib, UsageLib, UtilLib } = require(path.join(here, '..', 'web', 'lib.js'));
+const { A11yLib, ActivityLib, BackLib, BudgetLib, ChatLib, FormatLib, FreeQuotaLib, ImageLib, LogLib, MDLib, MetaLib, ModelLib, OptionsLib, RateLib, SseLib, StorageLib, StreamLib, UsageLib, UtilLib } = require(path.join(here, '..', 'web', 'lib.js'));
 
 // ---- MDLib.parse ----
 
@@ -1782,4 +1782,86 @@ test('UsageLib.numbers: extracts nested cached and reasoning tokens', () => {
     { prompt: null, completion: null, cached: 7, reasoning: 3, total: null });
   assert.deepEqual(UsageLib.numbers(null),
     { prompt: null, completion: null, cached: null, reasoning: null, total: null });
+});
+
+// ---- OptionsLib (chat options: system profiles, snippets, params) ----
+
+test('OptionsLib.renderTemplate: fills known placeholders and keeps unknown ones', () => {
+  assert.equal(OptionsLib.renderTemplate('Hi {name}, review {code}', { name: 'Ada' }), 'Hi Ada, review {code}');
+  assert.equal(OptionsLib.renderTemplate('Plain {not a placeholder}', { x: 1 }), 'Plain {not a placeholder}');
+  assert.equal(OptionsLib.renderTemplate('{a} {a}', { a: 2 }), '2 2');
+  assert.equal(OptionsLib.renderTemplate(null, { a: 1 }), '');
+  assert.equal(OptionsLib.renderTemplate('{a}', { a: null }), '{a}');
+  assert.equal(OptionsLib.renderTemplate('{a}', { a: 0 }), '0');
+});
+
+test('OptionsLib.placeholders / firstPlaceholder: names and bounds', () => {
+  assert.deepEqual(OptionsLib.placeholders('{lang} {task} {lang}'), ['lang', 'task']);
+  assert.deepEqual(OptionsLib.placeholders('none'), []);
+  assert.equal(OptionsLib.firstPlaceholder('sum: a'), null);
+  assert.deepEqual(OptionsLib.firstPlaceholder('Please {translate} this to {lang}'), {
+    name: 'translate', start: 7, end: 18,
+  });
+});
+
+test('OptionsLib.buildSystemMessage: trims and drops blank profiles', () => {
+  assert.deepEqual(OptionsLib.buildSystemMessage('  You are terse.  '), { role: 'system', content: 'You are terse.' });
+  assert.equal(OptionsLib.buildSystemMessage('   '), null);
+  assert.equal(OptionsLib.buildSystemMessage(null), null);
+  assert.equal(OptionsLib.buildSystemMessage(undefined), null);
+});
+
+test('OptionsLib.filterParams: keeps only valid supported parameters', () => {
+  assert.deepEqual(OptionsLib.filterParams(null), {});
+  assert.deepEqual(OptionsLib.filterParams({
+    temperature: '0.7', top_p: '0.9', max_completion_tokens: '512', seed: '42', reasoning_effort: 'HIGH',
+  }), { temperature: 0.7, top_p: 0.9, max_completion_tokens: 512, seed: 42, reasoning_effort: 'high' });
+  assert.deepEqual(OptionsLib.filterParams({
+    temperature: '', top_p: null, max_completion_tokens: '', seed: '', reasoning_effort: '',
+  }), {});
+  // out of range / wrong shape values are dropped
+  assert.deepEqual(OptionsLib.filterParams({
+    temperature: 2.5, top_p: 1.5, max_completion_tokens: 0, seed: 1.5, reasoning_effort: 'extreme',
+  }), {});
+  assert.deepEqual(OptionsLib.filterParams({ temperature: -0.1, top_p: -1, max_completion_tokens: 12.5 }), {});
+  assert.deepEqual(OptionsLib.filterParams({ temperature: true, seed: 'abc' }), {});
+  assert.deepEqual(OptionsLib.filterParams({ temperature: 0, top_p: 0, max_completion_tokens: 1, seed: 0 }), {
+    temperature: 0, top_p: 0, max_completion_tokens: 1, seed: 0,
+  });
+  assert.deepEqual(OptionsLib.filterParams({ temperature: 1.5, unknown: 9 }), { temperature: 1.5 });
+});
+
+test('OptionsLib.tauriArgs: camelCase keys only for present params', () => {
+  assert.deepEqual(OptionsLib.tauriArgs({}), {});
+  assert.deepEqual(OptionsLib.tauriArgs({
+    temperature: 0.5, top_p: 0.8, max_completion_tokens: 100, seed: 7, reasoning_effort: 'low',
+  }), { temperature: 0.5, topP: 0.8, maxCompletionTokens: 100, seed: 7, reasoningEffort: 'low' });
+});
+
+test('OptionsLib.filterSnippets: matches title or text, newest order kept', () => {
+  const list = [
+    { id: '1', title: 'Translate', text: 'Translate {text} to {lang}' },
+    { id: '2', title: 'Review', text: 'Review this code for bugs' },
+  ];
+  assert.deepEqual(OptionsLib.filterSnippets(list, '').map((s) => s.id), ['1', '2']);
+  assert.deepEqual(OptionsLib.filterSnippets(list, 'BUG').map((s) => s.id), ['2']);
+  assert.deepEqual(OptionsLib.filterSnippets(list, 'lang').map((s) => s.id), ['1']);
+  assert.deepEqual(OptionsLib.filterSnippets(list, 'zzz'), []);
+  assert.deepEqual(OptionsLib.filterSnippets(null, 'x'), []);
+});
+
+test('OptionsLib.insertSnippet: inserts at cursor and selects first placeholder', () => {
+  const r = OptionsLib.insertSnippet('Hello world', 5, 'Hi {name}!');
+  assert.equal(r.text, 'HelloHi {name}! world');
+  assert.equal(r.text.slice(r.start, r.end), 'name');
+  const plain = OptionsLib.insertSnippet('ab', 1, 'XY');
+  assert.equal(plain.text, 'aXYb');
+  assert.equal(plain.start, 3);
+  assert.equal(plain.end, 3);
+  const atEnd = OptionsLib.insertSnippet('abc', 999, '{x}');
+  assert.equal(atEnd.text, 'abc{x}');
+  assert.equal(atEnd.text.slice(atEnd.start, atEnd.end), 'x');
+  const empty = OptionsLib.insertSnippet('', 0, 'x');
+  assert.equal(empty.text, 'x');
+  assert.deepEqual([empty.start, empty.end], [1, 1]);
 });

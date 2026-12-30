@@ -878,6 +878,105 @@ const ChatLib = {
   },
 };
 
+const OptionsLib = {
+  PLACEHOLDER_RE: /\{([A-Za-z0-9_.-]+)\}/g,
+  REASONING_EFFORTS: ['low', 'medium', 'high'],
+
+  // Replace {name} placeholders whose value is known; unknown placeholders stay
+  // in place so the user can fill them in the composer.
+  renderTemplate(text, vars) {
+    const src = String(text == null ? '' : text);
+    const v = vars || {};
+    return src.replace(/\{([A-Za-z0-9_.-]+)\}/g, (m, name) =>
+      Object.prototype.hasOwnProperty.call(v, name) && v[name] != null ? String(v[name]) : m);
+  },
+
+  // Unique placeholder names in order of first appearance.
+  placeholders(text) {
+    const src = String(text == null ? '' : text);
+    const out = [];
+    for (const m of src.matchAll(/\{([A-Za-z0-9_.-]+)\}/g)) {
+      if (out.indexOf(m[1]) < 0) out.push(m[1]);
+    }
+    return out;
+  },
+
+  // Bounds of the first {placeholder} in text, or null.
+  firstPlaceholder(text) {
+    const src = String(text == null ? '' : text);
+    const m = /\{([A-Za-z0-9_.-]+)\}/.exec(src);
+    if (!m) return null;
+    return { name: m[1], start: m.index, end: m.index + m[0].length };
+  },
+
+  // First message for the payload from a selected system prompt profile.
+  buildSystemMessage(text) {
+    const t = String(text == null ? '' : text).trim();
+    if (!t) return null;
+    return { role: 'system', content: t };
+  },
+
+  // Keep only supported, in-range chat parameters. Numeric strings are coerced;
+  // empty or invalid values are dropped so they are never sent upstream.
+  filterParams(raw) {
+    const p = raw || {};
+    const num = (v) => {
+      if (v == null || v === '' || typeof v === 'boolean') return NaN;
+      const n = Number(v);
+      return Number.isFinite(n) ? n : NaN;
+    };
+    const out = {};
+    const t = num(p.temperature);
+    if (Number.isFinite(t) && t >= 0 && t <= 2) out.temperature = t;
+    const tp = num(p.top_p);
+    if (Number.isFinite(tp) && tp >= 0 && tp <= 1) out.top_p = tp;
+    const m = num(p.max_completion_tokens);
+    if (Number.isFinite(m) && m >= 1 && Math.floor(m) === m && m <= 10000000) out.max_completion_tokens = m;
+    const s = num(p.seed);
+    if (Number.isFinite(s) && Math.floor(s) === s && Math.abs(s) <= 2147483647) out.seed = s;
+    const re = String(p.reasoning_effort == null ? '' : p.reasoning_effort).trim().toLowerCase();
+    if (OptionsLib.REASONING_EFFORTS.indexOf(re) >= 0) out.reasoning_effort = re;
+    return out;
+  },
+
+  // Map filtered params to Tauri command argument names.
+  tauriArgs(params) {
+    const p = params || {};
+    const out = {};
+    if (p.temperature != null) out.temperature = p.temperature;
+    if (p.top_p != null) out.topP = p.top_p;
+    if (p.max_completion_tokens != null) out.maxCompletionTokens = p.max_completion_tokens;
+    if (p.seed != null) out.seed = p.seed;
+    if (p.reasoning_effort != null) out.reasoningEffort = p.reasoning_effort;
+    return out;
+  },
+
+  // Snippet search over title and text; empty query returns a copy of the list.
+  filterSnippets(list, q) {
+    const items = Array.isArray(list) ? list : [];
+    const needle = String(q == null ? '' : q).trim().toLowerCase();
+    if (!needle) return items.slice();
+    return items.filter((s) => s && (
+      String(s.title || '').toLowerCase().indexOf(needle) >= 0 ||
+      String(s.text || '').toLowerCase().indexOf(needle) >= 0
+    ));
+  },
+
+  // Insert snippet text at the composer cursor. Returns the new text plus the
+  // selection range for the first placeholder name (or a caret after the snippet).
+  insertSnippet(value, cursor, snippet) {
+    const src = String(value == null ? '' : value);
+    const snip = String(snippet == null ? '' : snippet);
+    const n = Number(cursor);
+    const pos = Number.isFinite(n) ? Math.max(0, Math.min(src.length, Math.floor(n))) : src.length;
+    const text = src.slice(0, pos) + snip + src.slice(pos);
+    const ph = OptionsLib.firstPlaceholder(snip);
+    if (ph) return { text, start: pos + ph.start + 1, end: pos + ph.end - 1 };
+    const caret = pos + snip.length;
+    return { text, start: caret, end: caret };
+  },
+};
+
 const StreamLib = {
   // True when an assistant message already holds visible streamed output.
   isPartialAnswer(msg) {
@@ -1357,11 +1456,12 @@ globalThis.StreamLib = StreamLib;
 globalThis.RateLib = RateLib;
 globalThis.UtilLib = UtilLib;
 globalThis.ChatLib = ChatLib;
+globalThis.OptionsLib = OptionsLib;
 globalThis.ImageLib = ImageLib;
 globalThis.FormatLib = FormatLib;
 globalThis.BudgetLib = BudgetLib;
 globalThis.FreeQuotaLib = FreeQuotaLib;
 globalThis.UsageLib = UsageLib;
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, A11yLib, ChatLib, StreamLib, RateLib, UtilLib, ImageLib, FormatLib, BudgetLib, FreeQuotaLib, UsageLib };
+  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, A11yLib, ChatLib, OptionsLib, StreamLib, RateLib, UtilLib, ImageLib, FormatLib, BudgetLib, FreeQuotaLib, UsageLib };
 }
