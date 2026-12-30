@@ -203,7 +203,8 @@ struct ChatRequest {
     model: String,
     messages: Vec<Value>,
     temperature: Option<f64>,
-    max_tokens: Option<u32>,
+    #[serde(alias = "max_tokens")]
+    max_completion_tokens: Option<u32>,
 }
 
 /// POST /api/chat — streams the upstream SSE body through untouched.
@@ -212,8 +213,8 @@ async fn chat(State(st): State<AppState>, Json(req): Json<ChatRequest>) -> Respo
     if let Some(t) = req.temperature {
         body["temperature"] = json!(t);
     }
-    if let Some(m) = req.max_tokens {
-        body["max_tokens"] = json!(m);
+    if let Some(m) = req.max_completion_tokens {
+        body["max_completion_tokens"] = json!(m);
     }
     let resp = match tokio::time::timeout(
         crate::STREAM_HANDSHAKE_TIMEOUT,
@@ -242,6 +243,7 @@ async fn chat(State(st): State<AppState>, Json(req): Json<ChatRequest>) -> Respo
         .and_then(|v| v.to_str().ok())
         .unwrap_or("text/event-stream")
         .to_string();
+    let gen_id = resp.headers().get("x-generation-id").cloned();
     let mut out = Response::new(Body::from_stream(resp.bytes_stream()));
     *out.status_mut() = status;
     out.headers_mut().insert(
@@ -249,5 +251,8 @@ async fn chat(State(st): State<AppState>, Json(req): Json<ChatRequest>) -> Respo
         HeaderValue::from_str(&content_type)
             .unwrap_or(HeaderValue::from_static("text/event-stream")),
     );
+    if let Some(gen_id) = gen_id {
+        out.headers_mut().insert("x-generation-id", gen_id);
+    }
     out
 }

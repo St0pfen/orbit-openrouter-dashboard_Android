@@ -60,7 +60,7 @@ impl CancelToken {
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum StreamEvent {
     Delta { content: String, reasoning: String, id: String },
-    Finish { finish_reason: String, usage: Value },
+    Finish { finish_reason: String, usage: Value, id: String },
     Error { message: String },
     Done,
 }
@@ -70,10 +70,12 @@ pub enum StreamEvent {
 pub fn map_event(ev: SseEvent) -> Option<StreamEvent> {
     match ev {
         SseEvent::Delta { content, reasoning, id } => Some(StreamEvent::Delta { content, reasoning, id }),
-        SseEvent::Finish { finish_reason, usage: _ } if finish_reason == "error" => {
+        SseEvent::Finish { finish_reason, usage: _, id: _ } if finish_reason == "error" => {
             Some(StreamEvent::Error { message: "stream ended with error".to_string() })
         }
-        SseEvent::Finish { finish_reason, usage } => Some(StreamEvent::Finish { finish_reason, usage }),
+        SseEvent::Finish { finish_reason, usage, id } => {
+            Some(StreamEvent::Finish { finish_reason, usage, id })
+        }
         SseEvent::Error(message) => Some(StreamEvent::Error { message }),
         SseEvent::Done | SseEvent::Ignore => None,
     }
@@ -238,13 +240,15 @@ mod tests {
         assert_eq!(
             serde_json::to_value(map_event(SseEvent::Finish {
                 finish_reason: "stop".into(),
-                usage: json!({"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7, "cost": 0.0001})
+                usage: json!({"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7, "cost": 0.0001}),
+                id: "gen-abc".into(),
             }))
             .unwrap(),
             json!({
                 "type": "finish",
                 "finish_reason": "stop",
-                "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7, "cost": 0.0001}
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7, "cost": 0.0001},
+                "id": "gen-abc"
             })
         );
         assert_eq!(
@@ -260,6 +264,7 @@ mod tests {
         let ev = map_event(SseEvent::Finish {
             finish_reason: "error".into(),
             usage: Value::Null,
+            id: String::new(),
         })
         .unwrap();
         assert!(matches!(ev, StreamEvent::Error { .. }));
@@ -293,7 +298,7 @@ mod tests {
             vec![
                 json!({"type": "delta", "content": "", "reasoning": "hmm", "id": "gen-xyz"}),
                 json!({"type": "delta", "content": "Hi", "reasoning": "", "id": "gen-xyz"}),
-                json!({"type": "finish", "finish_reason": "stop", "usage": {"total_tokens": 7}}),
+                json!({"type": "finish", "finish_reason": "stop", "usage": {"total_tokens": 7}, "id": ""}),
                 json!({"type": "done"}),
             ]
         );
@@ -501,7 +506,7 @@ mod tests {
         assert_eq!(
             events,
             vec![
-                json!({"type": "finish", "finish_reason": "stop", "usage": {"total_tokens": 7}}),
+                json!({"type": "finish", "finish_reason": "stop", "usage": {"total_tokens": 7}, "id": ""}),
                 json!({"type": "done"}),
             ]
         );

@@ -201,6 +201,8 @@ async fn chat(
     model: String,
     messages: Vec<Value>,
     temperature: Option<f64>,
+    max_completion_tokens: Option<u32>,
+    // Legacy alias for older frontends; forwarded as max_completion_tokens.
     max_tokens: Option<u32>,
     stream_id: u32,
     on_event: Channel<StreamEvent>,
@@ -210,8 +212,8 @@ async fn chat(
     if let Some(t) = temperature {
         body["temperature"] = json!(t);
     }
-    if let Some(m) = max_tokens {
-        body["max_tokens"] = json!(m);
+    if let Some(m) = max_completion_tokens.or(max_tokens) {
+        body["max_completion_tokens"] = json!(m);
     }
     let cancel = Arc::new(CancelToken::new());
     state

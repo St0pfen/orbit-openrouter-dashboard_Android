@@ -266,13 +266,8 @@ $('#tokenForm').addEventListener('submit', async (e) => {
 });
 
 // ---- model + conversation sheets ----
-function ctxLabel(n) { return n ? (n >= 1000 ? Math.round(n / 1000) + 'k' : String(n)) : ''; }
-function priceLabel(m) {
-  if (Number(m.prompt) < 0 || Number(m.completion) < 0) return 'variable pricing';
-  if (!m.prompt && !m.completion) return 'free';
-  const p = '$' + (m.prompt * 1e6).toFixed(2), c = '$' + (m.completion * 1e6).toFixed(2);
-  return p + ' in / ' + c + ' out per 1M';
-}
+function ctxLabel(n) { return FormatLib.ctxLabel(n); }
+function priceLabel(m) { return ModelLib.priceLabel(m); }
 function div(cls, text) {
   const d = document.createElement('div');
   d.className = cls;
@@ -431,13 +426,8 @@ async function fetchJson(path) {
   }
   return r.json();
 }
-function money(v, digits) { return '$' + Number(v || 0).toFixed(digits == null ? 4 : digits); }
-function compactNum(v) {
-  const n = Number(v || 0), a = Math.abs(n);
-  if (a >= 1e6) return (n / 1e6).toFixed(1).replace(/\.0$/, '') + 'M';
-  if (a >= 1e3) return (n / 1e3).toFixed(1).replace(/\.0$/, '') + 'k';
-  return String(Math.round(n));
-}
+function money(v, digits) { return FormatLib.money(v, digits); }
+function compactNum(v) { return FormatLib.compactNum(v); }
 function dash(v) { return v == null || v === '' ? '—' : String(v); }
 function barEl(pct) {
   const bar = div('bar');
@@ -481,6 +471,13 @@ async function renderCredits(body) {
       div('kv-line', 'limit reset: ' + dash(k.limit_reset) + ' · expires: ' + dash(k.expires_at)),
       div('kv-line', 'BYOK in limit: ' + byok)
     );
+    if (k.byok_usage_daily != null || k.byok_usage_weekly != null || k.byok_usage_monthly != null) {
+      card.append(div(
+        'kv-line',
+        'BYOK usage: today ' + money(k.byok_usage_daily, 2) + ' · week ' + money(k.byok_usage_weekly, 2) +
+          ' · month ' + money(k.byok_usage_monthly, 2)
+      ));
+    }
     body.append(card);
   } catch (e) {
     if (sheetMode !== 'credits') return;
@@ -601,7 +598,10 @@ function paintActivity(body) {
   body.append(toolbar);
   if (activityFetchedAt) {
     const p = (n) => String(n).padStart(2, '0');
-    body.append(div('activity-updated', 'Updated ' + p(activityFetchedAt.getHours()) + ':' + p(activityFetchedAt.getMinutes())));
+    body.append(div(
+      'activity-updated',
+      'Updated ' + p(activityFetchedAt.getUTCHours()) + ':' + p(activityFetchedAt.getUTCMinutes()) + ' UTC'
+    ));
   }
   body.append(modelInput, list);
   paintActivityList(list);
@@ -618,6 +618,8 @@ function paintActivityList(list) {
     ['Tokens', compactNum(agg.total.tokens)],
     ['Prompt', compactNum(agg.total.prompt_tokens)],
     ['Completion', compactNum(agg.total.completion_tokens)],
+    ['Reasoning', compactNum(agg.total.reasoning_tokens)],
+    ['Cached', compactNum(agg.total.cached_tokens)],
     ['Avg / req', money(agg.total.avg)],
   ]) {
     const card = div('stat');
@@ -633,13 +635,21 @@ function paintActivityList(list) {
   const maxDay = Math.max(...agg.days.map((d) => Number(d.usage || 0)), 0) || 1;
   for (const d of agg.days) {
     const block = div('day-block');
-    block.append(div('day-head', d.date + ' · ' + d.requests + ' req · ' + d.tokens + ' tok · ' + money(d.usage)));
+    block.append(div(
+      'day-head',
+      d.date + ' · ' + d.requests + ' req · ' + d.tokens + ' tok · ' + money(d.usage) +
+        ' · ' + d.cached_tokens + ' cached · ' + d.reasoning_tokens + ' reasoning'
+    ));
     block.append(barEl((Number(d.usage || 0) / maxDay) * 100));
     for (const r of d.models) {
       const tok = Number(r.prompt_tokens || 0) + Number(r.completion_tokens || 0);
+      const extra = [];
+      if (Number(r.cached_tokens || 0) > 0) extra.push(Number(r.cached_tokens) + ' cached');
+      if (Number(r.reasoning_tokens || 0) > 0) extra.push(Number(r.reasoning_tokens) + ' reasoning');
       block.append(div(
         'act-row',
-        d.date + ' · ' + (r.model || '') + ' · ' + Number(r.requests || 0) + ' req · ' + tok + ' tok · ' + money(r.usage)
+        d.date + ' · ' + (r.model || '') + ' · ' + Number(r.requests || 0) + ' req · ' + tok + ' tok' +
+          (extra.length ? ' · ' + extra.join(' · ') : '') + ' · ' + money(r.usage)
       ));
     }
     list.append(block);
@@ -667,9 +677,7 @@ function addLog(entry) {
   saveLogs();
 }
 function logRowText(e) {
-  const d = new Date(e.ts || Date.now());
-  const p = (n) => String(n).padStart(2, '0');
-  const when = p(d.getDate()) + '.' + p(d.getMonth() + 1) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+  const when = FormatLib.logTime(e.ts != null ? e.ts : Date.now());
   const parts = [when, e.model || ''];
   if (e.tokens != null) parts.push(e.tokens + ' tok');
   if (e.cost != null) parts.push(money(e.cost));
@@ -980,7 +988,10 @@ async function send() {
         if (ev.type === 'delta') {
           if (ev.id) streamGenId = ev.id;
           applyDelta(msg, node, ev.content, ev.reasoning);
-        } else if (ev.type === 'finish') applyFinish(msg, node, ev.usage);
+        } else if (ev.type === 'finish') {
+          if (ev.id) streamGenId = ev.id;
+          applyFinish(msg, node, ev.usage);
+        }
         else if (ev.type === 'error') streamErr = streamErr || new Error(ev.message || 'stream error');
       };
       await invoke('chat', { model, messages: payload, streamId: activeStream, onEvent: ch });
@@ -994,6 +1005,8 @@ async function send() {
       });
       if (res.status === 401) { const err = new Error('unauthorized'); err.unauthorized = true; throw err; }
       if (!res.ok) throw new Error(await errorText(res));
+      const genHeader = res.headers.get('X-Generation-Id');
+      if (genHeader) streamGenId = genHeader.trim();
       const reader = res.body.getReader();
       const dec = new TextDecoder();
       let buf = '';

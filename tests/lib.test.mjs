@@ -6,7 +6,7 @@ import path from 'node:path';
 
 const require = createRequire(import.meta.url);
 const here = path.dirname(fileURLToPath(import.meta.url));
-const { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, UtilLib } = require(path.join(here, '..', 'web', 'lib.js'));
+const { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib, MetaLib, UtilLib, FormatLib } = require(path.join(here, '..', 'web', 'lib.js'));
 
 // ---- MDLib.parse ----
 
@@ -110,10 +110,10 @@ test('userContent: text plus images builds array parts', () => {
 // ---- ModelLib.filterModels ----
 
 const models = [
-  { id: 'a/b', name: 'Beta', prompt: 0.000002, completion: 0.000004, input_modalities: ['text'] },
-  { id: 'a/a', name: 'Alpha', prompt: 0, completion: 0, input_modalities: ['text', 'image'] },
-  { id: 'c/c', name: 'Gamma', prompt: 0.000001, completion: 0.000001, input_modalities: ['text', 'image'] },
-  { id: 'd/d', name: 'Delta', prompt: 0, completion: 0, input_modalities: ['text'] },
+  { id: 'a/b', name: 'Beta', prompt: 0.000002, completion: 0.000004, request: 0, input_modalities: ['text'] },
+  { id: 'a/a', name: 'Alpha', prompt: 0, completion: 0, request: 0, input_modalities: ['text', 'image'] },
+  { id: 'c/c', name: 'Gamma', prompt: 0.000001, completion: 0.000001, request: 0, input_modalities: ['text', 'image'] },
+  { id: 'd/d', name: 'Delta', prompt: 0, completion: 0, request: 0, input_modalities: ['text'] },
 ];
 const ids = (list) => list.map((m) => m.id);
 
@@ -132,10 +132,50 @@ test('filterModels: fav filter keeps favourites', () => {
   assert.deepEqual(ids(ModelLib.filterModels(models, { favs: [], filter: 'fav' })), []);
 });
 
-test('filterModels: free filter needs prompt and completion both zero', () => {
+test('filterModels: free filter needs prompt, completion and request all zero', () => {
   assert.deepEqual(ids(ModelLib.filterModels(models, { filter: 'free' })), ['a/a', 'd/d']);
-  const halfFree = [{ id: 'x', name: 'X', prompt: 0, completion: 0.001, input_modalities: ['text'] }];
+  const halfFree = [{ id: 'x', name: 'X', prompt: 0, completion: 0.001, request: 0, input_modalities: ['text'] }];
   assert.deepEqual(ModelLib.filterModels(halfFree, { filter: 'free' }), []);
+  const perRequest = [{ id: 'r', name: 'R', prompt: 0, completion: 0, request: 0.001, input_modalities: ['text'] }];
+  assert.deepEqual(ModelLib.filterModels(perRequest, { filter: 'free' }), []);
+});
+
+test('filterModels: free filter excludes missing or NaN pricing', () => {
+  const bad = [
+    { id: 'missing', name: 'Missing' },
+    { id: 'nan', name: 'NaN', prompt: 'abc', completion: 0, request: 0 },
+    { id: 'no-request', name: 'NoReq', prompt: 0, completion: 0 },
+    { id: 'ok', name: 'OK', prompt: 0, completion: 0, request: 0 },
+  ];
+  assert.deepEqual(ids(ModelLib.filterModels(bad, { filter: 'free' })), ['ok']);
+});
+
+test('filterModels: price sort puts missing/NaN prices last and negative after real prices', () => {
+  const list = [
+    { id: 'nan', name: 'NaN' },
+    { id: 'var', name: 'Var', prompt: -1, completion: -1, request: 0 },
+    { id: 'cheap', name: 'Cheap', prompt: 0.5, completion: 1, request: 0 },
+    { id: 'weird', name: 'Weird', prompt: 'abc', completion: 0, request: 0 },
+  ];
+  assert.deepEqual(ids(ModelLib.filterModels(list, { sort: 'price' })), ['cheap', 'nan', 'var', 'weird']);
+});
+
+test('priceLabel: free only when prompt, completion and request are numeric zero', () => {
+  assert.equal(ModelLib.priceLabel({ prompt: 0, completion: 0, request: 0 }), 'free');
+  assert.equal(ModelLib.priceLabel({ prompt: '0', completion: '0', request: '0' }), 'free');
+  assert.equal(ModelLib.priceLabel({ prompt: 0, completion: 0 }), 'pricing unavailable');
+  assert.equal(ModelLib.priceLabel({ prompt: 0, completion: 0, request: 0.01 }), '$0.00 in / $0.00 out per 1M');
+  assert.equal(ModelLib.priceLabel({}), 'pricing unavailable');
+  assert.equal(ModelLib.priceLabel({ prompt: 'x', completion: 0, request: 0 }), 'pricing unavailable');
+});
+
+test('priceLabel: negative pricing is shown as variable pricing', () => {
+  assert.equal(ModelLib.priceLabel({ prompt: -1, completion: -1, request: 0 }), 'variable pricing');
+  assert.equal(ModelLib.priceLabel({ prompt: 0.000001, completion: -1, request: 0 }), 'variable pricing');
+});
+
+test('priceLabel: formats regular per-million prices', () => {
+  assert.equal(ModelLib.priceLabel({ prompt: 0.000002, completion: 0.000004, request: 0 }), '$2.00 in / $4.00 out per 1M');
 });
 
 test('filterModels: vision filter checks input_modalities', () => {
@@ -228,9 +268,39 @@ test('aggregate: ignores rows without a valid YYYY-MM-DD date', () => {
   assert.equal(res.total.tokens, 5);
 });
 
+test('aggregate: rejects impossible calendar dates instead of rolling them over', () => {
+  const rows = [
+    { date: '2026-02-31', model: 'm', requests: 9, prompt_tokens: 9, completion_tokens: 9, usage: 9 },
+    { date: '2026-13-01', model: 'm', requests: 9, prompt_tokens: 9, completion_tokens: 9, usage: 9 },
+    { date: '2025-02-29', model: 'm', requests: 9, prompt_tokens: 9, completion_tokens: 9, usage: 9 },
+    { date: '2024-02-29', model: 'm', requests: 1, prompt_tokens: 2, completion_tokens: 3, usage: 0.01 },
+  ];
+  const res = ActivityLib.aggregate(rows, { days: 30 });
+  assert.deepEqual(res.days.map((d) => d.date), ['2024-02-29']);
+  assert.equal(res.total.requests, 1);
+});
+
+test('aggregate: sums reasoning and cached tokens per day, model and total', () => {
+  const rows = [
+    { date: '2026-12-28', model: 'a/m', requests: 1, prompt_tokens: 10, completion_tokens: 5, reasoning_tokens: 2, cached_tokens: 4, usage: 0.01 },
+    { date: '2026-12-28', model: 'b/m', requests: 1, prompt_tokens: 8, completion_tokens: 3, reasoning_tokens: 1, cached_tokens: 6, usage: 0.02 },
+  ];
+  const res = ActivityLib.aggregate(rows, { days: 30 });
+  assert.equal(res.days[0].reasoning_tokens, 3);
+  assert.equal(res.days[0].cached_tokens, 10);
+  assert.equal(res.total.reasoning_tokens, 3);
+  assert.equal(res.total.cached_tokens, 10);
+  const a = res.byModel.find((m) => m.model === 'a/m');
+  assert.equal(a.reasoning_tokens, 2);
+  assert.equal(a.cached_tokens, 4);
+});
+
 const EMPTY_AGG = {
   days: [],
-  total: { requests: 0, tokens: 0, usage: 0, prompt_tokens: 0, completion_tokens: 0, avg: 0 },
+  total: {
+    requests: 0, tokens: 0, usage: 0, prompt_tokens: 0, completion_tokens: 0,
+    reasoning_tokens: 0, cached_tokens: 0, avg: 0,
+  },
   byModel: [],
 };
 
@@ -693,4 +763,52 @@ test('debounce: cancel drops a pending call', async () => {
   fn.cancel();
   await sleep(40);
   assert.deepEqual(calls, []);
+});
+
+// ---- FormatLib ----
+
+test('FormatLib.money: formats finite values and returns dash for non-finite/missing', () => {
+  assert.equal(FormatLib.money(0, 2), '$0.00');
+  assert.equal(FormatLib.money(0.00123, 4), '$0.0012');
+  assert.equal(FormatLib.money('1.5', 2), '$1.50');
+  assert.equal(FormatLib.money(NaN), '—');
+  assert.equal(FormatLib.money(Infinity), '—');
+  assert.equal(FormatLib.money(-Infinity), '—');
+  assert.equal(FormatLib.money('abc'), '—');
+  assert.equal(FormatLib.money(undefined), '—');
+  assert.equal(FormatLib.money(null), '—');
+});
+
+test('FormatLib.compactNum: formats k/M and returns dash for non-finite/missing', () => {
+  assert.equal(FormatLib.compactNum(999), '999');
+  assert.equal(FormatLib.compactNum(1500), '1.5k');
+  assert.equal(FormatLib.compactNum(1000000), '1M');
+  assert.equal(FormatLib.compactNum(2500000), '2.5M');
+  assert.equal(FormatLib.compactNum(NaN), '—');
+  assert.equal(FormatLib.compactNum('abc'), '—');
+  assert.equal(FormatLib.compactNum(undefined), '—');
+  assert.equal(FormatLib.compactNum(Infinity), '—');
+});
+
+test('FormatLib.ctxLabel: supports M and guards invalid values', () => {
+  assert.equal(FormatLib.ctxLabel(8192), '8k');
+  assert.equal(FormatLib.ctxLabel(128000), '128k');
+  assert.equal(FormatLib.ctxLabel(1048576), '1M');
+  assert.equal(FormatLib.ctxLabel(2000000), '2M');
+  assert.equal(FormatLib.ctxLabel(1500000), '1.5M');
+  assert.equal(FormatLib.ctxLabel(0), '');
+  assert.equal(FormatLib.ctxLabel(NaN), '');
+  assert.equal(FormatLib.ctxLabel(null), '');
+});
+
+test('FormatLib.logTime: shows year for other years and never NaN.NaN', () => {
+  const now = new Date(2026, 5, 15, 12, 0, 0).getTime();
+  const sameYear = new Date(2026, 11, 28, 9, 5, 0).getTime();
+  const otherYear = new Date(2025, 0, 3, 14, 7, 0).getTime();
+  assert.equal(FormatLib.logTime(sameYear, now), '28.12 09:05');
+  assert.equal(FormatLib.logTime(otherYear, now), '03.01.2025 14:07');
+  for (const bad of [NaN, 'not-a-date', {}, null, undefined]) {
+    const out = FormatLib.logTime(bad, now);
+    assert.ok(!/NaN/.test(out), `unexpected NaN for ${String(bad)}: ${out}`);
+  }
 });
