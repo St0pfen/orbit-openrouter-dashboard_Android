@@ -1,7 +1,8 @@
 use crate::openrouter::{trim_activity, trim_credits, trim_generation, trim_key, trim_models};
 use crate::AppState;
 use axum::body::Body;
-use axum::extract::{Query, Request, State};
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{DefaultBodyLimit, Query, Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -14,7 +15,15 @@ const INDEX: &str = include_str!("../web/index.html");
 const CSS: &str = include_str!("../web/style.css");
 const JS: &str = include_str!("../web/app.js");
 const LIB: &str = include_str!("../web/lib.js");
+#[cfg(debug_assertions)]
 const UITEST: &str = include_str!("../web/uitest.html");
+
+/// Chat requests can carry base64-encoded image attachments.
+pub const CHAT_BODY_LIMIT: usize = 16 * 1024 * 1024;
+/// Upper bound for buffered upstream JSON GET responses.
+pub const MAX_JSON_GET_BYTES: usize = 10 * 1024 * 1024;
+
+const PREVIEW_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
 
 pub fn router(state: AppState) -> Router {
     let api = Router::new()
@@ -23,22 +32,69 @@ pub fn router(state: AppState) -> Router {
         .route("/credits", get(credits))
         .route("/activity", get(activity))
         .route("/generation", get(generation))
-        .route("/chat", post(chat))
+        .route(
+            "/chat",
+            post(chat).layer(DefaultBodyLimit::max(CHAT_BODY_LIMIT)),
+        )
         .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
-    Router::new()
+    let statics = Router::new()
         .route("/", get(index))
         .route("/style.css", get(css))
         .route("/app.js", get(js))
-        .route("/lib.js", get(lib))
-        .route("/uitest.html", get(uitest))
+        .route("/lib.js", get(lib));
+    // The UI test page is a development aid only; it is neither bundled into
+    // release builds nor routed there.
+    #[cfg(debug_assertions)]
+    let statics = statics.route("/uitest.html", get(uitest));
+    Router::new()
+        .merge(statics)
         .nest("/api", api)
+        .layer(middleware::from_fn(security_headers))
         .with_state(state)
 }
 
+/// Adds baseline browser security headers to every response.
+async fn security_headers(req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let h = resp.headers_mut();
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(PREVIEW_CSP),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+/// Length-checked constant-time byte comparison for access tokens.
+fn tokens_equal(a: &str, b: &str) -> bool {
+    let a = a.as_bytes();
+    let b = b.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 async fn require_token(State(st): State<AppState>, req: Request, next: Next) -> Response {
-    if req.headers().get("x-access-token").and_then(|v| v.to_str().ok())
-        != Some(st.token.as_str())
-    {
+    let ok = req
+        .headers()
+        .get("x-access-token")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|t| tokens_equal(t, &st.token));
+    if !ok {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
     }
     next.run(req).await
@@ -60,6 +116,7 @@ async fn lib() -> Response {
     ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], LIB).into_response()
 }
 
+#[cfg(debug_assertions)]
 async fn uitest() -> Response {
     ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], UITEST).into_response()
 }
@@ -73,8 +130,60 @@ fn upstream_failed(e: reqwest::Error) -> Response {
         .into_response()
 }
 
-/// GET an upstream JSON document with the given bearer key; upstream errors pass
-/// through unchanged (status + body), invalid JSON becomes 502.
+fn upstream_too_large() -> Response {
+    (
+        StatusCode::BAD_GATEWAY,
+        Json(json!({"error": format!(
+            "upstream response too large (limit {MAX_JSON_GET_BYTES} bytes)"
+        )})),
+    )
+        .into_response()
+}
+
+/// Normalizes an upstream error body: valid JSON objects pass through, anything
+/// else (HTML/text/empty) becomes `{"error": ...}` with application/json.
+fn upstream_error(status: StatusCode, bytes: &[u8]) -> Response {
+    if let Ok(v) = serde_json::from_slice::<Value>(bytes) {
+        if v.is_object() {
+            return (status, Json(v)).into_response();
+        }
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let snippet: String = text.trim().chars().take(512).collect();
+    let msg = if snippet.is_empty() {
+        format!("upstream error ({})", status.as_u16())
+    } else {
+        format!("upstream error ({}): {snippet}", status.as_u16())
+    };
+    (status, Json(json!({"error": msg}))).into_response()
+}
+
+/// Reads an upstream body, enforcing `max` bytes via content-length and while
+/// streaming.
+async fn read_limited(mut resp: reqwest::Response, max: usize) -> Result<Vec<u8>, Response> {
+    if let Some(len) = resp.content_length() {
+        if len as usize > max {
+            return Err(upstream_too_large());
+        }
+    }
+    let mut buf = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if buf.len() + chunk.len() > max {
+                    return Err(upstream_too_large());
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(e) => return Err(upstream_failed(e)),
+        }
+    }
+    Ok(buf)
+}
+
+/// GET an upstream JSON document with the given bearer key; upstream errors are
+/// returned as JSON with their status, invalid JSON becomes 502.
 async fn upstream_json(st: &AppState, path: &str, key: &str) -> Result<Value, Response> {
     let resp = match st
         .client
@@ -87,12 +196,9 @@ async fn upstream_json(st: &AppState, path: &str, key: &str) -> Result<Value, Re
         Err(e) => return Err(upstream_failed(e)),
     };
     let status = passthrough_status(resp.status().as_u16());
-    let bytes = match resp.bytes().await {
-        Ok(b) => b,
-        Err(e) => return Err(upstream_failed(e)),
-    };
+    let bytes = read_limited(resp, MAX_JSON_GET_BYTES).await?;
     if !status.is_success() {
-        return Err((status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response());
+        return Err(upstream_error(status, &bytes));
     }
     serde_json::from_slice::<Value>(&bytes).map_err(|_| {
         (StatusCode::BAD_GATEWAY, Json(json!({"error": "invalid upstream response"}))).into_response()
@@ -144,57 +250,20 @@ async fn generation(State(st): State<AppState>, Query(q): Query<GenerationQuery>
     }
 }
 
-/// GET /api/models — fetches the upstream list and trims it; upstream errors pass through.
+/// GET /api/models — fetches the upstream list and trims it; upstream errors are
+/// JSON-wrapped.
 async fn models(State(st): State<AppState>) -> Response {
-    let resp = match st
-        .client
-        .get(format!("{}/models", st.base_url))
-        .bearer_auth(&st.api_key)
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => return upstream_failed(e),
-    };
-    let status = passthrough_status(resp.status().as_u16());
-    let bytes = match resp.bytes().await {
-        Ok(b) => b,
-        Err(e) => return upstream_failed(e),
-    };
-    if !status.is_success() {
-        return (status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response();
-    }
-    match serde_json::from_slice::<Value>(&bytes) {
+    match upstream_json(&st, "/models", &st.api_key).await {
         Ok(v) => Json(Value::Array(trim_models(&v))).into_response(),
-        Err(_) => (StatusCode::BAD_GATEWAY, Json(json!({"error": "invalid upstream response"})))
-            .into_response(),
+        Err(r) => r,
     }
 }
 
 /// GET /api/key — trimmed credit info.
 async fn key(State(st): State<AppState>) -> Response {
-    let resp = match st
-        .client
-        .get(format!("{}/key", st.base_url))
-        .bearer_auth(&st.api_key)
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => return upstream_failed(e),
-    };
-    let status = passthrough_status(resp.status().as_u16());
-    let bytes = match resp.bytes().await {
-        Ok(b) => b,
-        Err(e) => return upstream_failed(e),
-    };
-    if !status.is_success() {
-        return (status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response();
-    }
-    match serde_json::from_slice::<Value>(&bytes) {
+    match upstream_json(&st, "/key", &st.api_key).await {
         Ok(v) => Json(trim_key(&v)).into_response(),
-        Err(_) => (StatusCode::BAD_GATEWAY, Json(json!({"error": "invalid upstream response"})))
-            .into_response(),
+        Err(r) => r,
     }
 }
 
@@ -207,7 +276,17 @@ struct ChatRequest {
 }
 
 /// POST /api/chat — streams the upstream SSE body through untouched.
-async fn chat(State(st): State<AppState>, Json(req): Json<ChatRequest>) -> Response {
+async fn chat(
+    State(st): State<AppState>,
+    payload: Result<Json<ChatRequest>, JsonRejection>,
+) -> Response {
+    let req = match payload {
+        Ok(Json(req)) => req,
+        Err(rejection) => {
+            let status = rejection.status();
+            return (status, Json(json!({"error": rejection.body_text()}))).into_response();
+        }
+    };
     let mut body = json!({"model": req.model, "messages": req.messages, "stream": true});
     if let Some(t) = req.temperature {
         body["temperature"] = json!(t);
@@ -236,6 +315,13 @@ async fn chat(State(st): State<AppState>, Json(req): Json<ChatRequest>) -> Respo
         }
     };
     let status = passthrough_status(resp.status().as_u16());
+    if !status.is_success() {
+        let bytes = match read_limited(resp, MAX_JSON_GET_BYTES).await {
+            Ok(b) => b,
+            Err(r) => return r,
+        };
+        return upstream_error(status, &bytes);
+    }
     let content_type = resp
         .headers()
         .get(header::CONTENT_TYPE)
@@ -250,4 +336,18 @@ async fn chat(State(st): State<AppState>, Json(req): Json<ChatRequest>) -> Respo
             .unwrap_or(HeaderValue::from_static("text/event-stream")),
     );
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tokens_equal;
+
+    #[test]
+    fn tokens_equal_checks_full_value() {
+        assert!(tokens_equal("abcdef0123456789", "abcdef0123456789"));
+        assert!(!tokens_equal("abcdef0123456789", "abcdef0123456788"));
+        assert!(!tokens_equal("abcdef0123456789", "abcdef01234567890"));
+        assert!(!tokens_equal("", "a"));
+        assert!(tokens_equal("", ""));
+    }
 }

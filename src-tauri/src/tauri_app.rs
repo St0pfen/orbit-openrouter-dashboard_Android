@@ -280,8 +280,25 @@ fn cancel_chat(state: State<AppState>, stream_id: u32) {
     }
 }
 
+/// Only the bundled app origin may navigate; external links and arbitrary URLs
+/// are blocked (no opener plugin is bundled). `withGlobalTauri` stays enabled
+/// because web/app.js relies on `window.__TAURI__`; strict CSP plus this
+/// navigation guard narrow the exposure instead of an ES-module refactor.
+fn is_allowed_navigation(url: &tauri::Url) -> bool {
+    match url.scheme() {
+        "tauri" | "about" => true,
+        "http" | "https" => url.host_str() == Some("tauri.localhost"),
+        _ => false,
+    }
+}
+
 pub fn run() {
     tauri::Builder::default()
+        .plugin(
+            tauri::plugin::Builder::<tauri::Wry>::new("navigation-guard")
+                .on_navigation(|_webview, url| is_allowed_navigation(url))
+                .build(),
+        )
         .setup(|app| {
             let dir = app.path().app_config_dir()?;
             app.manage(AppState::new(dir.join("key"), dir.join("mgmt_key")));
