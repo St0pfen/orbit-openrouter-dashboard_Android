@@ -397,12 +397,24 @@ const SseLib = {
   },
 };
 
+const BackLib = {
+  // Route a hardware/gesture back press to the innermost dismissible UI layer.
+  route(state) {
+    const s = state || {};
+    if (s.sheetOpen) return s.logDetail ? 'log-list' : 'close-sheet';
+    if (s.tokenOpen && s.tokenDismissable) return 'hide-token';
+    if (s.streaming) return 'stop-stream';
+    return 'default';
+  },
+};
+
 globalThis.MDLib = MDLib;
 globalThis.ModelLib = ModelLib;
 globalThis.ActivityLib = ActivityLib;
 globalThis.LogLib = LogLib;
 globalThis.StorageLib = StorageLib;
 globalThis.SseLib = SseLib;
+globalThis.BackLib = BackLib;
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib };
+  module.exports = { MDLib, ModelLib, ActivityLib, LogLib, StorageLib, SseLib, BackLib };
 }
