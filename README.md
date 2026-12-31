@@ -174,7 +174,14 @@ dist/         gitignored; signed APK built by scripts/build-android.sh
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+**Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International (CC BY-NC-SA 4.0)** —
+full text in [LICENSE](LICENSE).
+
+- **Non-commercial only:** no selling, no paid access, no distribution bundled with advertising.
+- **Attribution required:** any copy, fork or derivative must name the original project
+  (*Orbit – OpenRouter Dashboard* by Steffen / St0pfen) and link to
+  https://github.com/St0pfen/orbit-openrouter-dashboard_Android.
+- **Share-alike:** derivatives must be released under the same license.
 
 ## Status
 
